@@ -1,7 +1,7 @@
 name: MY EARTH isolated signed release validation
 on:
   push:
-    branches: [my-earth-v1051-platform-validation]
+    branches: [my-earth-v1052-platform-validation]
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,20 +18,20 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           packages: platform-tools
-      - name: Download exact signed baseline 0.10.50
-        uses: actions/download-artifact@v4
-        with:
-          name: MY-EARTH-signed-APK
-          run-id: 45923761434
-          github-token: ${{ github.token }}
-          path: previous-1050
-      - name: Download exact signed R8 release candidate 0.10.51
+      - name: Download exact signed baseline 0.10.51
         uses: actions/download-artifact@v4
         with:
           name: MY-EARTH-signed-APK
           run-id: 45932489845
           github-token: ${{ github.token }}
-          path: candidate-1051
+          path: previous-1051
+      - name: Download exact signed R8 release candidate 0.10.52
+        uses: actions/download-artifact@v4
+        with:
+          name: MY-EARTH-signed-APK
+          run-id: 46245559811
+          github-token: ${{ github.token }}
+          path: candidate-1052
       - name: Compile isolated Android platform-only regression harness
         env:
           ANDROID_SIGNING_BUNDLE: ${{ secrets.ANDROID_SIGNING_BUNDLE }}
@@ -59,11 +59,12 @@ jobs:
               subprocess.run([os.environ['BT']+'/apksigner','sign','--ks',str(key),'--ks-key-alias',values['keyAlias'],'--ks-pass','env:HARNESS_STORE_PW','--key-pass','env:HARNESS_KEY_PW','--out','platform-test.apk','aligned-harness.apk'],env=env,check=True)
           PY
           "$BT/apksigner" verify platform-test.apk
-          "$BT/apksigner" verify candidate-1051/app-release.apk
-          "$BT/apksigner" verify previous-1050/app-release.apk
+          "$BT/apksigner" verify candidate-1052/app-release.apk
+          "$BT/apksigner" verify previous-1051/app-release.apk
           echo 'Isolated platform harness compiled and signed'
       - name: Exact signed APK in-place upgrade and real Android 16 regression
         timeout-minutes: 15
-        run: bash patches/platform-harness/smoke.sh
+        run: bash patches/platform-harness/reboot-smoke.sh
 
 # Verify the already-built signed APKs without rebuilding or publishing.
+
