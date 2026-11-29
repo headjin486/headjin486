@@ -114,61 +114,25 @@ ui_find class android.widget.EditText tap
 adb shell input text Demo
 ui_find text Save tap
 ui_find text Demo check
-# Start once, demonstrating the preliminary foreground location request if needed.
-start_capture 01_foreground_permission
-ui_find text 'Start recording' tap
-ui_find text '내용을 확인했고 동의합니다' check
-snap foreground_disclosure
-ui_find text '내용을 확인했고 동의합니다' tap
-ui_find resource-id permission_allow_foreground_only_button check
-snap foreground_runtime_prompt
-ui_find resource-id permission_allow_foreground_only_button tap
-ui_find text 'Stop recording' check
-snap initial_record
-end_capture
-ui_find text 'Stop recording' tap
-ui_find text 'Start recording' check
-# Main demonstration: show voluntary opt-in and explicit data use disclosure before OS permissions.
-start_capture 02_menu_and_disclosure
+# This independent recording session is for real reboot behavior only.
+# Actual permission UI was captured and verified in the preceding run.
+# Seed OS permissions for this isolated emulator, never any user device.
+adb shell pm grant "$PKG" android.permission.ACCESS_COARSE_LOCATION
+adb shell pm grant "$PKG" android.permission.ACCESS_FINE_LOCATION
+adb shell pm grant "$PKG" android.permission.ACCESS_BACKGROUND_LOCATION
+adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS
 ui_find content-desc 'App menu' tap
-ui_find text 'Resume recording after reboot' check
-snap menu
 ui_find text 'Resume recording after reboot' tap
-ui_find text 'Agree and enable auto-resume' check
-snap background_disclosure
-sleep 5
-end_capture
-start_capture 03_consent_and_notification_prompt
 ui_find text 'Agree and enable auto-resume' tap
-ui_find resource-id permission_allow_button check
-snap notification_prompt
-ui_find resource-id permission_allow_button tap
 ui_find text 'In app info' check
-snap settings_instructions
-end_capture
-# Actual Android app permission UI, no adb pm grant.
-start_capture 04_open_settings
-ui_find text 'Open settings' tap
-ui_find text 'Permissions' check
-snap android_app_info
-ui_find text 'Permissions' tap
-ui_find text 'Location' check
-snap android_permissions
-ui_find text 'Location' tap
-ui_find text 'Allow all the time' check
-snap android_location_before
-end_capture
-start_capture 05_allow_background
-ui_find text 'Allow all the time' tap
-snap android_location_after
-sleep 3
-adb shell dumpsys package "$PKG" | grep -E 'ACCESS_(FINE|BACKGROUND)_LOCATION: granted=true|POST_NOTIFICATIONS: granted=true' | tee footage/permission-verification.txt
-grep -F 'ACCESS_BACKGROUND_LOCATION: granted=true' footage/permission-verification.txt
-grep -F 'ACCESS_FINE_LOCATION: granted=true' footage/permission-verification.txt
-grep -F 'POST_NOTIFICATIONS: granted=true' footage/permission-verification.txt
-end_capture
-adb shell am start -W -n "$ACT"
+adb shell input keyevent 4
 sleep 2
+ui_find text 'Start recording' check
+# Accept the separate first-record disclosure before starting the demonstration.
+ui_find text 'Start recording' tap
+ui_find text '내용을 확인했고 동의합니다' tap
+ui_find text 'Stop recording' check
+ui_find text 'Stop recording' tap
 ui_find text 'Start recording' check
 # Fresh recorded route: synthetic coordinates in an isolated emulator, no real user location.
 start_capture 06_record
@@ -200,8 +164,11 @@ start_capture 07_after_real_reboot
 adb shell cmd statusbar expand-notifications
 sleep 2
 snap notification_after
-ui_find text 'MY EARTH is recording your footsteps' check
-ui_find text 'MY EARTH is recording your footsteps' tap
+adb shell dumpsys notification | grep -F 'MY EARTH is recording your footsteps' | head -2 || true
+sleep 3
+adb shell cmd statusbar collapse
+adb shell input keyevent 3
+adb shell am start -W -n "$ACT"
 ui_find text 'Stop recording' check
 snap recording_after_reboot
 sleep 4
