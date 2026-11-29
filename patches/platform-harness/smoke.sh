@@ -115,11 +115,11 @@ run_platform_test() {
   grep -F 'INSTRUMENTATION_CODE: -1' "/tmp/my-earth-$mode.txt"
   grep -F 'PASS:' "/tmp/my-earth-$mode.txt"
 }
-test -s previous-1050/app-release.apk
-test -s candidate-1051/app-release.apk
+test -s previous-1051/app-release.apk
+test -s candidate-1052/app-release.apk
 test -s platform-test.apk
-adb install previous-1050/app-release.apk
-launch_check old-1050
+adb install previous-1051/app-release.apk
+launch_check old-1052
 ui_find text English tap
 sleep 3
 ui_find class android.widget.EditText tap
@@ -129,12 +129,12 @@ sleep 3
 ui_find text SmokeTest check
 adb install platform-test.apk
 run_platform_test seed
-adb install -r candidate-1051/app-release.apk
-launch_check upgrade-before-test-1051
+adb install -r candidate-1052/app-release.apk
+launch_check upgrade-before-test-1052
 ui_find text SmokeTest check
 run_platform_test verify
 adb uninstall com.earthunlock.releaseharness
-launch_check upgrade-1051
+launch_check upgrade-1052
 ui_find text SmokeTest check
 ui_find text "백업 · 계정" tap
 ui_find text "Google 계정 연결 / 기기 변경 복원" check
@@ -148,7 +148,7 @@ ui_find text "Google 계정 연결 / 기기 변경 복원" tap
 ui_find text "Google 계정으로 기록 보호" check
 ui_find text "현재 기록을 Google에 연결" tap
 sleep 4
-check_running google-sign-in-intent-1051
+check_running google-sign-in-intent-1052
 adb shell input keyevent 4
 sleep 2
 adb shell am start -W -n "$ACT"
@@ -165,30 +165,80 @@ for n in $(seq 1 6); do
   adb shell input swipe "$((width*3/4))" "$((height/3))" "$((width/4))" "$((height*2/5))" 120
 done
 sleep 4
-check_running map-and-badges-1051
+check_running map-and-badges-1052
 # Exercise background/resume without force stop, then a separate relaunch.
 adb shell input keyevent 3
 sleep 2
 adb shell am start -W -n "$ACT"
 sleep 4
 ui_find text SmokeTest check
-check_running resume-1051
+check_running resume-1052
 adb shell pm grant "$PKG" android.permission.ACCESS_COARSE_LOCATION
 adb shell pm grant "$PKG" android.permission.ACCESS_FINE_LOCATION
+adb shell pm grant "$PKG" android.permission.ACCESS_BACKGROUND_LOCATION
+adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS
+# Grant actual permissions in the test emulator, then give separate consent through real UI.
+ui_find content-desc "App menu" tap
+ui_find text "Resume recording after reboot" tap
+ui_find text "Agree and enable auto-resume" tap
+ui_find text "In app info" check
+adb shell input keyevent 4
+sleep 2
 ui_find text "Start recording" tap
 ui_find text "내용을 확인했고 동의합니다" tap
 ui_find text "Stop recording" check
-adb emu geo fix 128.34 36.12
-sleep 5
-adb emu geo fix 128.3401 36.1201
-sleep 5
-check_running recording-1051
+adb emu geo fix 128.36 36.14
+sleep 7
+adb emu geo fix 128.3601 36.1401
+sleep 7
+check_running recording-1052
+
+foreground_running() {
+  adb shell dumpsys activity services "$PKG" | grep -F 'isForeground=true' >/dev/null
+}
+reboot_phone() {
+  adb shell input keyevent 3
+  adb reboot
+  timeout 150 adb wait-for-device
+  for n in $(seq 1 90); do
+    if [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" == "1" ]]; then break; fi
+    sleep 3
+  done
+  [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == "1" ]]
+  adb shell input keyevent 82
+  sleep 6
+}
+# Real reboot: never launch the app before checking the location foreground service.
+reboot_phone
+for n in $(seq 1 30); do
+  if foreground_running; then break; fi
+  sleep 2
+done
+foreground_running
+echo 'PASS: enabled prior recording restarted automatically after real reboot without opening app'
+for n in $(seq 1 4); do
+  adb emu geo fix 128.3606 36.1406
+  sleep 5
+done
+adb shell am start -W -n "$ACT"
+ui_find text "Stop recording" check
 ui_find text "Stop recording" tap
 ui_find text "Start recording" check
-check_running recording-stopped-1051
-launch_check relaunch-1051
+sleep 3
+if foreground_running; then echo 'FAIL: service still running after explicit stop'; exit 1; fi
+reboot_phone
+sleep 15
+if foreground_running; then echo 'FAIL: explicitly stopped recording restarted'; exit 1; fi
+echo 'PASS: explicitly stopped recording remains stopped after a second real reboot'
+
+# Validate actual post-boot location persisted and stop intent survived reboot.
+adb install platform-test.apk
+run_platform_test verifyRebootFix
+adb uninstall com.earthunlock.releaseharness
+launch_check relaunch-1052
 ui_find text SmokeTest check
 adb uninstall "$PKG"
-adb install candidate-1051/app-release.apk
-launch_check fresh-1051
-echo "All 0.10.51 startup, direct upgrade, storage preservation, rollback, badge, map gesture, resume and recording lifecycle checks passed."
+adb install candidate-1052/app-release.apk
+launch_check fresh-1052
+echo "All 0.10.52 startup, direct upgrade, storage preservation, rollback, badge, map gesture, resume and recording lifecycle checks passed."
+

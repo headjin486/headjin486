@@ -48,15 +48,20 @@ public final class ReleaseHarness extends Instrumentation {
             String mode=args.getString("mode");
             String version=ctx.getPackageManager().getPackageInfo(ctx.getPackageName(),0).versionName;
             if ("seed".equals(mode)) {
-                require("0.10.50".equals(version),"seed version mismatch");
+                require("0.10.51".equals(version),"seed version mismatch");
                 seed();
                 result.putString("stream","\nPASS: old app baseline seeded and golden records saved\n");
             } else if ("verify".equals(mode)) {
-                require("0.10.51".equals(version),"update version mismatch");
+                require("0.10.52".equals(version),"update version mismatch");
                 verifyUpgrade();
                 verifyResources();
                 verifyContours();
-                result.putString("stream","\nPASS: existing GPS records, explored cells, area/distance, transaction rollback, OAuth resources and contour topology\n");
+                verifyNewSegment();
+                result.putString("stream","\nPASS: existing GPS records, explored cells, area/distance, transaction rollback, OAuth resources, contour topology and no artificial gap after reboot\n");
+            } else if ("verifyRebootFix".equals(mode)) {
+                require("0.10.52".equals(version),"reboot test version mismatch");
+                verifyRebootFix();
+                result.putString("stream","\nPASS: fresh GPS fix persisted after real reboot; stopped recording intent is false\n");
             } else throw new IllegalArgumentException("Unknown mode "+mode);
             finish(Activity.RESULT_OK,result);
         } catch (Throwable e) {
@@ -130,6 +135,41 @@ public final class ReleaseHarness extends Instrumentation {
         }
         try(SQLiteOpenHelper s=open()){check(s,"full");}
     }
+    private void verifyNewSegment() throws Exception {
+        try(SQLiteOpenHelper s=open()) {
+            double distance=stat(s,"distanceMeters").doubleValue();
+            int count=stat(s,"count").intValue();
+            Method newSegment=storeClass.getDeclaredMethod("recordAndRevealNewSegment",pointClass,double.class);
+            newSegment.setAccessible(true);
+            // About 111 m from the old last point, within ordinary interpolation limits.
+            newSegment.invoke(s,pointConstructor.newInstance(80.00105,10.0002,5f,1700000730000L),12.0);
+            require(stat(s,"count").intValue()==count+1,"New segment point must persist");
+            require(Math.abs(stat(s,"distanceMeters").doubleValue()-distance)<0.000001,"Distance across interrupted segment was counted");
+            SQLiteDatabase db=s.getWritableDatabase();
+            long middleY=Math.round(6371000.0*Math.toRadians(80.00055)/5.0);
+            long x=Math.round(6371000.0*Math.toRadians(10.0002)/5.0);
+            try(Cursor c=db.rawQuery("SELECT COUNT(*) FROM explored_cells WHERE cell_x=? AND cell_y=?",new String[]{Long.toString(x),Long.toString(middleY)})){
+                require(c.moveToFirst()&&c.getInt(0)==0,"Unobserved gap was falsely revealed");
+            }
+            try(Cursor c=db.rawQuery("SELECT starts_segment FROM points ORDER BY time DESC,_id DESC LIMIT 1",null)){
+                require(c.moveToFirst()&&c.getInt(0)==1,"Segment marker was not persisted");
+            }
+            db.execSQL("UPDATE app_stats SET distance_meters=NULL,last_lat=NULL,last_lon=NULL,last_accuracy=NULL,last_time=NULL WHERE _id=1");
+            require(Math.abs(stat(s,"distanceMeters").doubleValue()-distance)<0.000001,"Distance rebuild ignored segment boundary");
+        }
+    }
+    private void verifyRebootFix() throws Exception {
+        try(SQLiteOpenHelper s=open()) {
+            SQLiteDatabase db=s.getReadableDatabase();
+            try(Cursor c=db.rawQuery("SELECT COUNT(*) FROM points WHERE lat BETWEEN 36.1404 AND 36.1408 AND lon BETWEEN 128.3604 AND 128.3608",null)){
+                require(c.moveToFirst()&&c.getInt(0)>0,"No fresh GPS point at the post-reboot location");
+            }
+        }
+        SharedPreferences prefs=ctx.getSharedPreferences("my_earth_recording_resume",Context.MODE_PRIVATE);
+        require(!prefs.getBoolean("recording_requested",true),"Explicit stop did not persist");
+        require(prefs.getBoolean("boot_resume_opt_in_v1",false),"Opt-in did not persist");
+    }
+
     private void verifyResources() {
         int id=ctx.getResources().getIdentifier("default_web_client_id","string",ctx.getPackageName());
         require(id!=0 && ctx.getString(id).endsWith(".apps.googleusercontent.com"),"OAuth resource removed");
@@ -151,3 +191,4 @@ public final class ReleaseHarness extends Instrumentation {
         require(rings!=null&&rings.size()==3,"Expected exterior, hole and standalone cell, got "+(rings==null?"null":rings.size()));
     }
 }
+
