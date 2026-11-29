@@ -2,7 +2,7 @@ name: MY EARTH Android Build
 
 on:
   push:
-    branches: [my-earth-v1052-recording-resume]
+    branches: [my-earth-v1053-first-run-setup]
     paths:
       - 'EarthExplorerAndroid_MVP_v0.7.4_Source.zip'
       - '.github/workflows/earth-unlock-build.yml'
@@ -14,7 +14,7 @@ permissions:
   contents: read
   actions: read
 
-# MY EARTH release pipeline: source ZIP + ordered patches; release candidate v0.10.52
+# MY EARTH release pipeline: source ZIP + ordered patches; release candidate v0.10.53
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -223,6 +223,8 @@ jobs:
         run: python patches/apply_v1051_release_r8.py source
       - name: Apply v0.10.52 consent-based reboot recording recovery
         run: python patches/apply_v1052_recording_resume.py source
+      - name: Apply v0.10.53 guided first-run setup
+        run: python patches/apply_v1053_first_run_setup.py source
       - name: Verify Play release policy and account deletion flow
         working-directory: source
         run: python scripts/verify-play-release-policy.py
@@ -236,8 +238,8 @@ jobs:
           grep -F 'applicationId = "com.earthunlock.app"' "$GRADLE"
           grep -F 'compileSdk = 36' "$GRADLE"
           grep -F 'targetSdk = 36' "$GRADLE"
-          grep -F 'versionCode = 105' "$GRADLE"
-          grep -F 'versionName = "0.10.52"' "$GRADLE"
+          grep -F 'versionCode = 106' "$GRADLE"
+          grep -F 'versionName = "0.10.53"' "$GRADLE"
           grep -F 'android:foregroundServiceType="location"' "$MANIFEST"
           grep -F 'android:usesCleartextTraffic="false"' "$MANIFEST"
           grep -F 'android.permission.ACCESS_BACKGROUND_LOCATION' "$MANIFEST"
@@ -306,17 +308,17 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Download exact signed 0.10.51 APK for in-place upgrade regression
+      - name: Download exact signed 0.10.52 APK for in-place upgrade regression
         uses: actions/download-artifact@v4
         with:
           name: MY-EARTH-signed-APK
-          run-id: 45932489845
+          run-id: 46245559811
           github-token: ${{ github.token }}
-          path: previous-1051
+          path: previous-1052
       - name: Stage exact signed candidate APK
         run: |
-          mkdir -p candidate-1052
-          cp source/app/build/outputs/apk/release/app-release.apk candidate-1052/app-release.apk
+          mkdir -p candidate-1053
+          cp source/app/build/outputs/apk/release/app-release.apk candidate-1053/app-release.apk
       - name: Compile isolated Android platform-only regression harness
         env:
           ANDROID_SIGNING_BUNDLE: ${{ secrets.ANDROID_SIGNING_BUNDLE }}
@@ -344,9 +346,17 @@ jobs:
               subprocess.run([os.environ['BT']+'/apksigner','sign','--ks',str(key),'--ks-key-alias',values['keyAlias'],'--ks-pass','env:HARNESS_STORE_PW','--key-pass','env:HARNESS_KEY_PW','--out','platform-test.apk','aligned-harness.apk'],env=env,check=True)
           PY
           "$BT/apksigner" verify platform-test.apk
-          "$BT/apksigner" verify candidate-1052/app-release.apk
-          "$BT/apksigner" verify previous-1051/app-release.apk
+          "$BT/apksigner" verify candidate-1053/app-release.apk
+          "$BT/apksigner" verify previous-1052/app-release.apk
           echo 'Isolated platform harness compiled and signed'
-      - name: Android 16 signed upgrade, storage and real reboot regression
+      - name: Android 16 signed upgrade, storage, reboot and first-run regression
         timeout-minutes: 25
         run: bash patches/platform-harness/smoke.sh
+      - name: Capture first-run UI test screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MY-EARTH-onboarding-test
+          path: onboarding-1053.png
+          if-no-files-found: warn
+          retention-days: 30

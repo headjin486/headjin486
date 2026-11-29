@@ -48,6 +48,7 @@ for n in $(seq 1 90); do
 done
 [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" == "1" ]] || { echo "Emulator did not boot"; exit 1; }
 adb shell input keyevent 82
+adb shell cmd location set-location-enabled true
 adb shell settings put global window_animation_scale 0
 adb shell settings put global transition_animation_scale 0
 adb shell settings put global animator_duration_scale 0
@@ -78,12 +79,17 @@ ui_find() {
       if coords=$(python3 - "$field" "$target" <<'XMLPY'
 import sys,re,xml.etree.ElementTree as ET
 field,target=sys.argv[1:]
+candidates=[]
 for node in ET.parse('/tmp/my-earth-smoke.xml').iter('node'):
-    if target.casefold() in node.attrib.get(field,'').casefold():
+    value=node.attrib.get(field,'')
+    if target.casefold() in value.casefold():
         nums=list(map(int,re.findall(r'\d+',node.attrib.get('bounds',''))))
-        if len(nums)==4:
-            print((nums[0]+nums[2])//2,(nums[1]+nums[3])//2)
-            sys.exit(0)
+        if len(nums)==4 and nums[2]>nums[0] and nums[3]>nums[1]:
+            candidates.append((value.casefold()!=target.casefold(),(nums[2]-nums[0])*(nums[3]-nums[1]),(nums[0]+nums[2])//2,(nums[1]+nums[3])//2))
+if candidates:
+    _,_,x,y=sorted(candidates)[0]
+    print(x,y)
+    sys.exit(0)
 sys.exit(1)
 XMLPY
       ); then
@@ -115,11 +121,11 @@ run_platform_test() {
   grep -F 'INSTRUMENTATION_CODE: -1' "/tmp/my-earth-$mode.txt"
   grep -F 'PASS:' "/tmp/my-earth-$mode.txt"
 }
-test -s previous-1051/app-release.apk
-test -s candidate-1052/app-release.apk
+test -s previous-1052/app-release.apk
+test -s candidate-1053/app-release.apk
 test -s platform-test.apk
-adb install previous-1051/app-release.apk
-launch_check old-1052
+adb install previous-1052/app-release.apk
+launch_check old-1053
 ui_find text English tap
 sleep 3
 ui_find class android.widget.EditText tap
@@ -129,12 +135,12 @@ sleep 3
 ui_find text SmokeTest check
 adb install platform-test.apk
 run_platform_test seed
-adb install -r candidate-1052/app-release.apk
-launch_check upgrade-before-test-1052
+adb install -r candidate-1053/app-release.apk
+launch_check upgrade-before-test-1053
 ui_find text SmokeTest check
 run_platform_test verify
 adb uninstall com.earthunlock.releaseharness
-launch_check upgrade-1052
+launch_check upgrade-1053
 ui_find text SmokeTest check
 ui_find text "백업 · 계정" tap
 ui_find text "Google 계정 연결 / 기기 변경 복원" check
@@ -180,7 +186,8 @@ adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS
 # Grant actual permissions in the test emulator, then give separate consent through real UI.
 ui_find content-desc "App menu" tap
 ui_find text "Resume recording after reboot" tap
-ui_find text "Agree and enable auto-resume" tap
+ui_find text "Status: enabled." check
+ui_find text "Open settings" tap
 ui_find text "In app info" check
 adb shell input keyevent 4
 sleep 2
@@ -206,6 +213,7 @@ reboot_phone() {
   done
   [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == "1" ]]
   adb shell input keyevent 82
+adb shell cmd location set-location-enabled true
   sleep 6
 }
 # Real reboot: never launch the app before checking the location foreground service.
@@ -237,8 +245,81 @@ run_platform_test verifyRebootFix
 adb uninstall com.earthunlock.releaseharness
 launch_check relaunch-1052
 ui_find text SmokeTest check
+# New install: skip is permitted and is durable.
+new_user() {
+  ui_find text English tap
+  sleep 2
+  ui_find class android.widget.EditText tap
+  adb shell input text NewUser
+  ui_find text Save tap
+  ui_find text "Make the world your own map." check
+  ui_find text "Open my map" check
+}
 adb uninstall "$PKG"
-adb install candidate-1052/app-release.apk
-launch_check fresh-1052
-echo "All 0.10.52 startup, direct upgrade, storage preservation, rollback, badge, map gesture, resume and recording lifecycle checks passed."
+adb install candidate-1053/app-release.apk
+launch_check fresh-1053
+new_user
+ui_find text "0 of 4 ready" check
+ui_find text "Open my map" tap
+ui_find text "Start recording" check
+if foreground_running; then echo "FAIL: skipped onboarding started recording"; exit 1; fi
+adb install platform-test.apk
+run_platform_test verifyFreshSkip
+adb uninstall com.earthunlock.releaseharness
+launch_check fresh-skip-relaunch-1053
+ui_find text "Start recording" check
+echo "PASS: skipped onboarding did not return on relaunch"
 
+# Separate fresh-install scenario: real Google chooser cancellation, location disclosure,
+# Android permission dialog, explicit auto-resume consent, and Android settings.
+adb shell pm clear "$PKG"
+launch_check fresh-consent-1053
+new_user
+ui_find content-desc "Google account · Set up" tap
+sleep 5
+check_running fresh-google-chooser-1053
+adb shell input keyevent 4
+sleep 2
+adb shell input keyevent 3
+adb shell am start -W -n "$ACT"
+ui_find text "Make the world your own map." check
+ui_find content-desc "Location permissions · Set up" tap
+ui_find text "Location data use" check
+ui_find text "Agree and allow location" tap
+ui_find text "While using the app" tap
+ui_find text "1 of 4 ready" check
+if foreground_running; then echo "FAIL: granting location started recording"; exit 1; fi
+ui_find content-desc "Resume after reboot · Set up" tap
+ui_find text "Resume recording after reboot" check
+ui_find text "Agree and enable auto-resume" tap
+ui_find text "Allow" tap
+ui_find text "In app info" check
+ui_find text "Open settings" tap
+ui_find text "Permissions" tap
+ui_find text "Location" tap
+ui_find text "Allow all the time" tap
+adb shell input keyevent 4
+sleep 1
+adb shell input keyevent 4
+sleep 1
+adb shell input keyevent 4
+sleep 2
+adb shell input keyevent 3
+adb shell am start -W -n "$ACT"
+ui_find text "2 of 4 ready" check
+adb exec-out screencap -p > onboarding-1053.png
+ui_find text "Open my map" tap
+ui_find text "Start recording" check
+if foreground_running; then echo "FAIL: setup started recording"; exit 1; fi
+adb install platform-test.apk
+run_platform_test verifyFreshSetup
+adb uninstall com.earthunlock.releaseharness
+launch_check fresh-setup-relaunch-1053
+ui_find text "Start recording" check
+ui_find text "Start recording" tap
+ui_find text "Stop recording" check
+foreground_running
+ui_find text "Stop recording" tap
+ui_find text "Start recording" check
+echo "PASS: actual location recording starts only upon explicit user action after onboarding"
+echo "All 0.10.53 upgrade, storage preservation, reboot, onboarding, permission and recording checks passed."
