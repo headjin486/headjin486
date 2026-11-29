@@ -101,7 +101,9 @@ end_capture(){
   wait "$REC" || true
   adb pull "/sdcard/$CAP.mp4" "footage/$CAP.mp4"
   test -s "footage/$CAP.mp4"
-  ffprobe -v error -select_streams v:0 -show_entries stream=width,height -show_entries format=duration -of json "footage/$CAP.mp4"
+  if command -v ffprobe >/dev/null; then
+    ffprobe -v error -select_streams v:0 -show_entries stream=width,height -show_entries format=duration -of json "footage/$CAP.mp4"
+  fi
 }
 foreground_running(){
   adb shell dumpsys activity services "$PKG" | grep -F 'isForeground=true' >/dev/null
