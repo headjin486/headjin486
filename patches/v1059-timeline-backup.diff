@@ -1,0 +1,1157 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index c6d1a1c..a4088c7 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -24,8 +24,8 @@ android {
+         applicationId = "com.earthunlock.app"
+         minSdk = 26
+         targetSdk = 36
+-        versionCode = 111
+-        versionName = "0.10.58"
++        versionCode = 112
++        versionName = "0.10.59"
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+     testBuildType = "release"
+diff --git a/app/src/main/java/com/earthunlock/app/FirebaseBackupManager.kt b/app/src/main/java/com/earthunlock/app/FirebaseBackupManager.kt
+index ffc09e5..92334be 100644
+--- a/app/src/main/java/com/earthunlock/app/FirebaseBackupManager.kt
++++ b/app/src/main/java/com/earthunlock/app/FirebaseBackupManager.kt
+@@ -5,6 +5,12 @@ import android.os.SystemClock
+ import android.util.Base64
+ import com.google.firebase.auth.FirebaseAuth
+ import com.google.firebase.firestore.FieldValue
++import com.google.firebase.firestore.FieldPath
++import com.google.firebase.firestore.Source
++import com.google.firebase.firestore.CollectionReference
++import com.google.firebase.firestore.DocumentSnapshot
++import com.google.android.gms.tasks.Tasks
++import java.util.concurrent.TimeUnit
+ import com.google.firebase.firestore.FirebaseFirestore
+ import java.io.ByteArrayInputStream
+ import java.io.ByteArrayOutputStream
+@@ -14,12 +20,12 @@ import java.util.zip.GZIPInputStream
+ import java.util.zip.GZIPOutputStream
+ 
+ /**
+- * Optional cloud backup for revealed 5 m grid-cell IDs only.
+- * Raw GPS coordinates, timestamps, and route history are deliberately excluded.
++ * Optional map backup; exact timeline records require separate account-scoped consent.
+  */
+ object FirebaseBackupManager {
+     private const val PREFS = "my_earth_cloud_backup"
+     private const val ENABLED = "enabled"
++    private const val TIMELINE_UID = "timeline_uid"
+     private const val CHUNK_CELL_COUNT = 10000
+     private const val MIN_SYNC_INTERVAL_MS = 6 * 60 * 60 * 1000L
+     private val busy = AtomicBoolean(false)
+@@ -30,10 +36,36 @@ object FirebaseBackupManager {
+         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(ENABLED, false)
+ 
+     fun setEnabled(context: Context, enabled: Boolean) {
+-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+-            .edit().putBoolean(ENABLED, enabled).apply()
++        val edit = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(ENABLED, enabled)
++        if (!enabled) edit.remove(TIMELINE_UID)
++        edit.apply()
+     }
+ 
++    private fun googleUid(): String? = FirebaseAuth.getInstance().currentUser?.let { user ->
++        if (user.providerData.any { it.providerId == "google.com" }) user.uid else null
++    }
++
++    fun isTimelineEnabled(context: Context): Boolean = isEnabled(context) && googleUid()?.let { uid ->
++        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(TIMELINE_UID, null) == uid
++    } == true
++
++    /** Never infer this consent from an existing map-only preference or account linking. */
++    fun enableTimeline(context: Context): Boolean {
++        val uid = googleUid() ?: return false
++        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
++            .putBoolean(ENABLED,true).putString(TIMELINE_UID,uid).commit()
++    }
++
++    fun disableTimeline(context: Context) {
++        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(TIMELINE_UID).apply()
++    }
++
++    private fun canSync(context: Context,uid: String,full: Boolean = false): Boolean =
++        FirebaseAuth.getInstance().currentUser?.uid == uid && isEnabled(context) &&
++            (!full || isTimelineEnabled(context))
++
++    private fun <T> waitFor(task: com.google.android.gms.tasks.Task<T>): T = Tasks.await(task,60,TimeUnit.SECONDS)
++
+     fun requestSyncIfEnabled(
+         context: Context,
+         store: TrackStore,
+@@ -45,7 +77,7 @@ object FirebaseBackupManager {
+             return
+         }
+         val now = SystemClock.elapsedRealtime()
+-        if (!force && now - lastSyncAt < MIN_SYNC_INTERVAL_MS) {
++        if (!force && lastSyncAt != 0L && now - lastSyncAt < MIN_SYNC_INTERVAL_MS) {
+             onStatus(context.getString(R.string.backup_recent))
+             return
+         }
+@@ -65,11 +97,13 @@ object FirebaseBackupManager {
+                     .addOnSuccessListener { result ->
+                         val uid = result.user?.uid
+                         if (uid.isNullOrBlank()) {
++                            lastSyncAt = 0L
+                             busy.set(false)
+                             onStatus(context.getString(R.string.backup_no_auth))
+                         } else syncForUid(context, uid, store, onStatus)
+                     }
+                     .addOnFailureListener { error ->
++                        lastSyncAt = 0L
+                         busy.set(false)
+                         onStatus(context.getString(R.string.backup_auth_error, error.localizedMessage ?: error.javaClass.simpleName))
+                     }
+@@ -91,100 +125,117 @@ object FirebaseBackupManager {
+             onStatus(context.getString(R.string.backup_bad_uid))
+             return
+         }
+-        val chunks = FirebaseFirestore.getInstance()
+-            .collection("exploration_backups").document(uid).collection("chunks")
+-        onStatus(context.getString(R.string.backup_lookup))
+-        chunks.get()
+-            .addOnSuccessListener { snapshot ->
+-                worker.execute {
+-                    try {
+-                        val cloudCells = ArrayList<Pair<Long, Long>>()
+-                        for (document in snapshot.documents) {
+-                            val payload = document.getString("payload") ?: continue
+-                            val version = document.getLong("formatVersion") ?: continue
+-                            if (version != 1L) continue
+-                            cloudCells.addAll(decode(payload))
+-                        }
+-
+-                        onStatus(context.getString(R.string.backup_merge, cloudCells.size))
+-                        val restored = store.mergeExploredCells(cloudCells)
+-                        val localCells = store.exportExploredCells()
+-                        val cloudCellSet = cloudCells.toHashSet()
+-                        val missingCells = localCells.filterNot { cloudCellSet.contains(it) }
+-                        val existingDocumentIds = snapshot.documents.map { it.id }.toHashSet()
+-
+-                        onStatus(
+-                            context.getString(R.string.backup_delta, localCells.size, missingCells.size)
+-                        )
+-
+-                        val writes = ArrayList<com.google.android.gms.tasks.Task<Void>>()
+-                        var offset = 0
+-                        while (offset < missingCells.size) {
+-                            val end = minOf(offset + CHUNK_CELL_COUNT, missingCells.size)
+-                            val payload = encode(missingCells.subList(offset, end))
+-                            val digest = java.security.MessageDigest.getInstance("SHA-256")
+-                                .digest(payload.toByteArray(Charsets.UTF_8))
+-                                .joinToString("") { "%02x".format(it) }
+-                            val documentId = "delta_${digest}"
+-                            if (!existingDocumentIds.contains(documentId)) {
+-                                val data = hashMapOf<String, Any>(
+-                                    "formatVersion" to 1,
+-                                    "payload" to payload,
+-                                    "updatedAt" to FieldValue.serverTimestamp()
+-                                )
+-                                writes.add(chunks.document(documentId).set(data))
+-                            }
+-                            offset = end
+-                        }
+-
+-                        val finishSuccessfulBackup: (String) -> Unit = { detail ->
+-                            chunks.document("_backup_status")
+-                                .set(mapOf(
+-                                    "kind" to "backup_status",
+-                                    "updatedAt" to FieldValue.serverTimestamp()
+-                                ))
+-                                .addOnSuccessListener {
+-                                    busy.set(false)
+-                                    onStatus(detail)
+-                                }
+-                                .addOnFailureListener { error ->
+-                                    busy.set(false)
+-                                    onStatus(
+-                                        context.getString(R.string.backup_time_error, error.localizedMessage ?: error.toString())
+-                                    )
+-                                }
+-                        }
+-
+-                        if (writes.isEmpty()) {
+-                            finishSuccessfulBackup(
+-                                context.getString(R.string.backup_synced, localCells.size)
+-                            )
+-                        } else {
+-                            com.google.android.gms.tasks.Tasks.whenAll(writes)
+-                                .addOnCompleteListener { task ->
+-                                    if (task.isSuccessful) {
+-                                        finishSuccessfulBackup(
+-                                            context.getString(R.string.backup_success, localCells.size, missingCells.size, cloudCells.size, restored)
+-                                        )
+-                                    } else {
+-                                        busy.set(false)
+-                                        val error = task.exception
+-                                        onStatus(
+-                                            context.getString(R.string.backup_write_error, error?.localizedMessage ?: error.toString())
+-                                        )
+-                                    }
+-                                }
+-                        }
+-                    } catch (error: Exception) {
+-                        busy.set(false)
+-                        onStatus(context.getString(R.string.backup_process_error, error.localizedMessage ?: error.javaClass.simpleName))
+-                    }
++        worker.execute {
++            val full = isTimelineEnabled(context)
++            var mapCompleted = false
++            try {
++                check(canSync(context,uid))
++                val chunks = FirebaseFirestore.getInstance()
++                    .collection("exploration_backups").document(uid).collection("chunks")
++                onStatus(context.getString(R.string.backup_lookup))
++                // Version 1 remains compatible with all existing map backups.
++                val snapshot = waitFor(chunks.whereEqualTo("formatVersion",1).get(Source.SERVER))
++                val cloudCells = snapshot.documents.flatMap { decode(checkNotNull(it.getString("payload"))) }
++                check(canSync(context,uid))
++                onStatus(context.getString(R.string.backup_merge,cloudCells.size))
++                val restored = store.mergeExploredCells(cloudCells)
++                val localCells = store.exportExploredCells()
++                val cloudCellSet = cloudCells.toHashSet()
++                val missingCells = localCells.filterNot { it in cloudCellSet }
++                onStatus(context.getString(R.string.backup_delta,localCells.size,missingCells.size))
++                for (cells in missingCells.chunked(CHUNK_CELL_COUNT)) {
++                    check(canSync(context,uid))
++                    val payload = encode(cells)
++                    val digest = java.security.MessageDigest.getInstance("SHA-256")
++                        .digest(payload.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
++                    val ref = chunks.document("delta_$digest")
++                    waitFor(FirebaseFirestore.getInstance().runTransaction { tx ->
++                        check(canSync(context,uid))
++                        if (!tx.get(ref).exists()) tx.set(ref,mapOf(
++                            "formatVersion" to 1, "payload" to payload, "updatedAt" to FieldValue.serverTimestamp()))
++                        true
++                    })
+                 }
++                check(canSync(context,uid))
++                waitFor(FirebaseFirestore.getInstance().runTransaction { tx ->
++                    check(canSync(context,uid))
++                    tx.set(chunks.document("_backup_status"),mapOf(
++                        "kind" to "backup_status","updatedAt" to FieldValue.serverTimestamp()))
++                    true
++                })
++                mapCompleted = true
++                if (full) {
++                    check(canSync(context,uid,true))
++                    syncTimeline(context,uid,chunks,store,onStatus)
++                    onStatus(context.getString(R.string.backup_full_success))
++                } else {
++                    onStatus(context.getString(R.string.backup_success,localCells.size,missingCells.size,cloudCells.size,restored))
++                }
++            } catch (_: Exception) {
++                lastSyncAt = 0L
++                // Do not expose raw location payloads in logs or exception messages.
++                onStatus(context.getString(if (mapCompleted && full) R.string.backup_full_partial else R.string.backup_sync_failed))
++            } finally { busy.set(false) }
++        }
++    }
++
++    private fun syncTimeline(context: Context,uid: String,chunks: CollectionReference,store: TrackStore,onStatus: (String) -> Unit) {
++        check(canSync(context,uid,true))
++        onStatus(context.getString(R.string.backup_timeline_progress))
++        val user = checkNotNull(FirebaseAuth.getInstance().currentUser)
++        check(user.uid == uid)
++        // Refresh linked-provider claims (important immediately after linking an anonymous account).
++        waitFor(user.getIdToken(true))
++        val origin = store.timelineOrigin()
++        val upper = store.timelineBackupUpper()
++        val covered = TimelineCoverage()
++        var cursor: DocumentSnapshot? = null
++        while (true) {
++            check(canSync(context,uid,true))
++            var query = chunks.whereEqualTo("formatVersion",2).orderBy(FieldPath.documentId()).limit(64)
++            cursor?.let { query = query.startAfter(it) }
++            val page = waitFor(query.get(Source.SERVER)).documents
++            if (page.isEmpty()) break
++            for (doc in page) {
++                check(canSync(context,uid,true))
++                val payload = checkNotNull(doc.getString("payload"))
++                check(doc.id == TimelineBackupCodec.documentId(payload))
++                val count = checkNotNull(doc.getLong("recordCount"))
++                check(count in 1L..TimelineBackupCodec.MAX_RECORDS.toLong())
++                val records = TimelineBackupCodec.decode(payload,count.toInt())
++                store.mergeTimelineBackup(records)
++                records.filter { it.source == origin }.forEach { covered.add(it.sequence) }
+             }
+-            .addOnFailureListener { error ->
+-                busy.set(false)
+-                onStatus(context.getString(R.string.backup_read_error, error.localizedMessage ?: error.toString()))
+-            }
++            cursor = page.last()
++            if (page.size < 64) break
++        }
++        var after = 0L
++        while (after < upper) {
++            check(canSync(context,uid,true))
++            val page = store.timelineBackupPage(after,upper)
++            if (page.isEmpty()) break
++            after = page.last().sequence
++            val missing = page.filterNot { it.sequence in covered }
++            if (missing.isEmpty()) continue
++            val payload = TimelineBackupCodec.encode(missing)
++            val ref = chunks.document(TimelineBackupCodec.documentId(payload))
++            // Transactions require a server connection; raw GPS writes are never queued offline.
++            waitFor(FirebaseFirestore.getInstance().runTransaction { tx ->
++                check(canSync(context,uid,true))
++                val existing = tx.get(ref)
++                if (existing.exists()) {
++                    check(existing.getString("payload") == payload && existing.getLong("recordCount") == missing.size.toLong())
++                } else tx.set(ref,mapOf("formatVersion" to 2,"payload" to payload,
++                    "recordCount" to missing.size,"updatedAt" to FieldValue.serverTimestamp()))
++                true
++            })
++        }
++        val status = chunks.document("_timeline_backup_status")
++        waitFor(FirebaseFirestore.getInstance().runTransaction { tx ->
++            check(canSync(context,uid,true))
++            tx.set(status,mapOf("kind" to "timeline_backup_status","updatedAt" to FieldValue.serverTimestamp()))
++            true
++        })
+     }
+ 
+     /** Delete only this user's cloud backup documents; local SQLite data is untouched. */
+@@ -231,7 +282,7 @@ object FirebaseBackupManager {
+         }
+         FirebaseFirestore.getInstance()
+             .collection("exploration_backups").document(user.uid)
+-            .collection("chunks").document("_backup_status").get()
++            .collection("chunks").document(if (isTimelineEnabled(context)) "_timeline_backup_status" else "_backup_status").get(Source.SERVER)
+             .addOnSuccessListener { document ->
+                 val stamp = document.getTimestamp("updatedAt")
+                 if (stamp == null) {
+@@ -262,9 +313,17 @@ object FirebaseBackupManager {
+             onComplete(false, context.getString(R.string.delete_not_signed_in))
+             return
+         }
++        if (!busy.compareAndSet(false,true)) {
++            onComplete(false,context.getString(R.string.backup_busy))
++            return
++        }
++        setEnabled(context,false)
++        val finish: (Boolean,String?) -> Unit = { success,error ->
++            busy.set(false); onComplete(success,error)
++        }
+         val chunks = FirebaseFirestore.getInstance()
+             .collection("exploration_backups").document(user.uid).collection("chunks")
+-        chunks.get()
++        chunks.get(Source.SERVER)
+             .addOnSuccessListener { snapshot ->
+                 try {
+                     val batches = snapshot.documents.chunked(400).map { documents ->
+@@ -275,7 +334,7 @@ object FirebaseBackupManager {
+                     com.google.android.gms.tasks.Tasks.whenAll(batches)
+                         .addOnSuccessListener {
+                             user.delete()
+-                                .addOnSuccessListener { onComplete(true, null) }
++                                .addOnSuccessListener { finish(true, null) }
+                                 .addOnFailureListener { error ->
+                                     val detail = error.localizedMessage ?: context.getString(R.string.delete_unknown)
+                                     val message = if (error is com.google.firebase.auth.FirebaseAuthRecentLoginRequiredException) {
+@@ -287,18 +346,18 @@ object FirebaseBackupManager {
+                                     } else {
+                                         context.getString(R.string.delete_auth_error, supportEmailForDeletion(), detail)
+                                     }
+-                                    onComplete(false, message)
++                                    finish(false, message)
+                                 }
+                         }
+                         .addOnFailureListener { error ->
+-                            onComplete(false, context.getString(R.string.delete_chunks_error, error.localizedMessage ?: context.getString(R.string.delete_unknown_error)))
++                            finish(false, context.getString(R.string.delete_chunks_error, error.localizedMessage ?: context.getString(R.string.delete_unknown_error)))
+                         }
+                 } catch (error: Exception) {
+-                    onComplete(false, context.getString(R.string.delete_process_error, error.localizedMessage ?: context.getString(R.string.delete_unknown_error)))
++                    finish(false, context.getString(R.string.delete_process_error, error.localizedMessage ?: context.getString(R.string.delete_unknown_error)))
+                 }
+             }
+             .addOnFailureListener { error ->
+-                onComplete(false, context.getString(R.string.delete_query_error, error.localizedMessage ?: context.getString(R.string.delete_unknown_error)))
++                finish(false, context.getString(R.string.delete_query_error, error.localizedMessage ?: context.getString(R.string.delete_unknown_error)))
+             }
+     }
+ 
+diff --git a/app/src/main/java/com/earthunlock/app/MainActivity.kt b/app/src/main/java/com/earthunlock/app/MainActivity.kt
+index a1b50e5..b332034 100644
+--- a/app/src/main/java/com/earthunlock/app/MainActivity.kt
++++ b/app/src/main/java/com/earthunlock/app/MainActivity.kt
+@@ -722,9 +722,13 @@ class MainActivity : Activity() {
+             getString(if (enabled) R.string.backup_enabled else R.string.backup_disabled), enabled), 8)
+         val lastBackup = BrandUi.label(this, getString(R.string.backup_checking), 13f)
+         BrandUi.append(backup, lastBackup, 8)
+-        BrandUi.append(backup, BrandUi.label(this, getString(R.string.backup_scope), 12f), 6)
++        val fullBackup = FirebaseBackupManager.isTimelineEnabled(this)
++        BrandUi.append(backup, BrandUi.label(this, getString(if (fullBackup) R.string.backup_scope_full else R.string.backup_scope), 12f), 6)
+         if (enabled) {
+             action(backup, R.string.backup_now, R.drawable.ic_brand_refresh, primary = true) { dialog.dismiss(); syncBackupNow() }
++            if (connected) action(backup, R.string.backup_change_scope, R.drawable.ic_brand_gear) {
++                dialog.dismiss(); confirmCloudBackupOptIn { showAccountAndBackup() }
++            }
+             action(backup, R.string.backup_off, R.drawable.ic_brand_gear) {
+                 dialog.dismiss()
+                 BrandDialog.Builder(this).setTitle(R.string.backup_off)
+@@ -830,13 +834,14 @@ class MainActivity : Activity() {
+         BrandDialog.Builder(this)
+             .setTitle(R.string.setup_backup_consent_title)
+             .setHeaderIcon(R.drawable.ic_brand_cloud)
+-            .setMessage(R.string.setup_backup_consent_body)
++            .setMessage(R.string.backup_full_consent)
+             .setNegativeButton(R.string.setup_backup_decline) { _, _ ->
+                 FirebaseBackupManager.setEnabled(this, false)
+                 refreshFirstRunSetup()
+                 afterChange?.invoke()
+             }
+-            .setPositiveButton(R.string.setup_backup_accept) { _, _ ->
++            .setNeutralButton(R.string.backup_map_only) { _, _ ->
++                FirebaseBackupManager.disableTimeline(this)
+                 FirebaseBackupManager.setEnabled(this, true)
+                 refreshFirstRunSetup()
+                 afterChange?.invoke()
+@@ -844,6 +849,16 @@ class MainActivity : Activity() {
+                     runOnUiThread { Toast.makeText(this, message, Toast.LENGTH_LONG).show() }
+                 }
+             }
++            .setPositiveButton(R.string.backup_map_and_timeline) { _, _ ->
++                if (FirebaseBackupManager.enableTimeline(this)) {
++                    refreshFirstRunSetup()
++                    afterChange?.invoke()
++                    syncBackupNow()
++                } else {
++                    Toast.makeText(this,R.string.backup_no_auth,Toast.LENGTH_LONG).show()
++                    afterChange?.invoke()
++                }
++            }
+             .setOnCancelListener { afterChange?.invoke() }
+             .show()
+     }
+diff --git a/app/src/main/java/com/earthunlock/app/TimelineBackupCodec.kt b/app/src/main/java/com/earthunlock/app/TimelineBackupCodec.kt
+new file mode 100644
+index 0000000..32cb3ec
+--- /dev/null
++++ b/app/src/main/java/com/earthunlock/app/TimelineBackupCodec.kt
+@@ -0,0 +1,101 @@
++package com.earthunlock.app
++
++import java.io.ByteArrayInputStream
++import java.io.ByteArrayOutputStream
++import java.io.DataInputStream
++import java.io.DataOutputStream
++import java.security.MessageDigest
++import java.util.Base64
++import java.util.UUID
++import java.util.zip.GZIPInputStream
++import java.util.zip.GZIPOutputStream
++
++/** Source identity is random per database; never a hardware identifier. */
++internal data class TimelineBackupRecord(
++    val source: String,
++    val sequence: Long,
++    val fix: TimelineFix,
++    val previous: TrackPoint?
++) {
++    val meters: Double get() = if (fix.startsSegment || previous == null) 0.0
++        else TrackMath.validSegmentDistanceMeters(previous, fix.point)
++}
++
++/** Versioned bounded chunks: preserve exact timestamps, boundaries and unknown area. */
++internal object TimelineBackupCodec {
++    const val MAX_RECORDS = 512
++    const val MAX_PAYLOAD = 160_000
++
++    fun validate(record: TimelineBackupRecord) {
++        require(UUID.fromString(record.source).toString() == record.source)
++        require(record.sequence in 1 until Long.MAX_VALUE)
++        fun valid(p: TrackPoint) = p.lat in -90.0..90.0 && p.lon in -180.0..180.0 &&
++            p.accuracy in 0f..100_000f && p.time > 0
++        require(valid(record.fix.point))
++        require(record.fix.newlyRevealedM2?.let { it.isFinite() && it >= 0.0 && it <= 1e12 } != false)
++        record.previous?.let { require(valid(it) && !record.fix.startsSegment && record.meters > 0.0) }
++    }
++
++    fun encode(records: List<TimelineBackupRecord>): String {
++        require(records.size in 1..MAX_RECORDS)
++        require(records.map { it.source to it.sequence }.toSet().size == records.size)
++        val bytes = ByteArrayOutputStream()
++        DataOutputStream(GZIPOutputStream(bytes)).use { out ->
++            out.writeInt(2)
++            out.writeInt(records.size)
++            records.forEach { record ->
++                validate(record)
++                out.writeUTF(record.source)
++                out.writeLong(record.sequence)
++                out.point(record.fix.point)
++                out.writeBoolean(record.fix.startsSegment)
++                out.writeBoolean(record.fix.newlyRevealedM2 != null)
++                record.fix.newlyRevealedM2?.let { out.writeDouble(it) }
++                out.writeBoolean(record.previous != null)
++                record.previous?.let { out.point(it) }
++            }
++        }
++        return Base64.getEncoder().encodeToString(bytes.toByteArray()).also { require(it.length <= MAX_PAYLOAD) }
++    }
++
++    fun decode(payload: String, expectedCount: Int): List<TimelineBackupRecord> {
++        require(payload.length in 1..MAX_PAYLOAD && expectedCount in 1..MAX_RECORDS)
++        return DataInputStream(GZIPInputStream(ByteArrayInputStream(Base64.getDecoder().decode(payload)))).use { input ->
++            require(input.readInt() == 2 && input.readInt() == expectedCount)
++            val records = List(expectedCount) {
++                val source = input.readUTF()
++                val seq = input.readLong()
++                val fix = TimelineFix(input.point(), input.readBoolean(), if (input.readBoolean()) input.readDouble() else null)
++                TimelineBackupRecord(source, seq, fix, if (input.readBoolean()) input.point() else null).also { validate(it) }
++            }
++            require(input.read() == -1)
++            require(records.map { it.source to it.sequence }.toSet().size == records.size)
++            records
++        }
++    }
++
++    fun documentId(payload: String): String = "timeline_" + MessageDigest.getInstance("SHA-256")
++        .digest(payload.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
++
++    private fun DataOutputStream.point(p: TrackPoint) {
++        writeDouble(p.lat); writeDouble(p.lon); writeFloat(p.accuracy); writeLong(p.time)
++    }
++    private fun DataInputStream.point() = TrackPoint(readDouble(), readDouble(), readFloat(), readLong())
++}
++
++/** Compact exact set of uploaded sequence IDs; holes never count as backed up. */
++internal class TimelineCoverage {
++    private val ranges = java.util.TreeMap<Long, Long>()
++    operator fun contains(id: Long): Boolean = (ranges.floorEntry(id)?.value ?: 0L) >= id
++    fun add(id: Long) {
++        require(id > 0 && id < Long.MAX_VALUE)
++        if (id in this) return
++        val lower = ranges.floorEntry(id)
++        val upper = ranges.ceilingEntry(id)
++        val from = if (lower != null && lower.value == id - 1) lower.key else id
++        val to = if (upper != null && upper.key == id + 1) {
++            ranges.remove(upper.key); upper.value
++        } else id
++        ranges[from] = to
++    }
++}
+diff --git a/app/src/main/java/com/earthunlock/app/TimelineMath.kt b/app/src/main/java/com/earthunlock/app/TimelineMath.kt
+index 373ee8f..7ac615a 100644
+--- a/app/src/main/java/com/earthunlock/app/TimelineMath.kt
++++ b/app/src/main/java/com/earthunlock/app/TimelineMath.kt
+@@ -70,4 +70,45 @@ internal object TimelineMath {
+         }
+         return TimelineDetail(if (summary.count == 0) null else summary.value(), paths)
+     }
++
++    private fun combine(a: TimelineDay?, b: TimelineDay): TimelineDay =
++        if (a == null) b else TimelineDay(a.distanceMeters + b.distanceMeters, a.fixCount + b.fixCount, null)
++
++    /** Multiple independent recording sources may have overlapping reveal area; do not invent a sum. */
++    fun mergeMonth(local: Map<LocalDate, TimelineDay>, archived: Sequence<TimelineBackupRecord>, zone: ZoneId): Map<LocalDate, TimelineDay> {
++        val result = local.toMutableMap()
++        val totals = mutableMapOf<Pair<String,LocalDate>,Accumulator>()
++        archived.forEach { record ->
++            val date = localDay(record.fix.point.time,zone)
++            totals.getOrPut(record.source to date) { Accumulator() }.add(record.fix,record.meters)
++        }
++        totals.forEach { (key,acc) -> result[key.second] = combine(result[key.second],acc.value()) }
++        return result
++    }
++
++    fun mergeDetail(local: TimelineDetail, archived: Sequence<TimelineBackupRecord>): TimelineDetail {
++        var summary = local.summary
++        val paths = local.segments.toMutableList()
++        val totals = mutableMapOf<String,Accumulator>()
++        val active = mutableMapOf<String,MutableList<TrackPoint>>()
++        archived.forEach { record ->
++            totals.getOrPut(record.source) { Accumulator() }.add(record.fix,record.meters)
++            val previous = record.previous
++            val current = record.fix.point
++            var path = active[record.source]
++            if (record.meters > 0.0 && previous != null) {
++                if (path?.lastOrNull() != previous) {
++                    path = mutableListOf(previous)
++                    paths.add(path)
++                }
++                checkNotNull(path).add(current)
++            } else {
++                path = mutableListOf(current)
++                paths.add(path)
++            }
++            active[record.source] = checkNotNull(path)
++        }
++        totals.values.forEach { summary = combine(summary,it.value()) }
++        return TimelineDetail(summary,paths)
++    }
+ }
+diff --git a/app/src/main/java/com/earthunlock/app/TrackStore.kt b/app/src/main/java/com/earthunlock/app/TrackStore.kt
+index a0723c3..c0b10f4 100644
+--- a/app/src/main/java/com/earthunlock/app/TrackStore.kt
++++ b/app/src/main/java/com/earthunlock/app/TrackStore.kt
+@@ -9,7 +9,7 @@ import kotlin.math.*
+ data class TrackPoint(val lat: Double, val lon: Double, val accuracy: Float, val time: Long)
+ data class ExploredCell(val x: Double, val y: Double, val scale: Int = 1)
+ 
+-class TrackStore(context: Context) : SQLiteOpenHelper(context, "earth_explorer.db", null, 7) {
++class TrackStore(context: Context) : SQLiteOpenHelper(context, "earth_explorer.db", null, 8) {
+     companion object { const val CELL_METERS = 5.0; private const val EARTH_RADIUS = TrackMath.EARTH_RADIUS_METERS }
+ 
+     override fun onCreate(db: SQLiteDatabase) {
+@@ -20,6 +20,7 @@ class TrackStore(context: Context) : SQLiteOpenHelper(context, "earth_explorer.d
+         db.execSQL("CREATE INDEX explored_cells_y_x ON explored_cells(cell_y, cell_x)")
+         createStatsTable(db)
+         ensureStatsAreaColumn(db)
++        createTimelineArchive(db)
+     }
+ 
+     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+@@ -32,8 +33,111 @@ class TrackStore(context: Context) : SQLiteOpenHelper(context, "earth_explorer.d
+         if (oldVersion < 6) db.execSQL("ALTER TABLE points ADD COLUMN starts_segment INTEGER NOT NULL DEFAULT 0")
+         // Historical reveal dates are unknown. Preserve NULL, never fabricate historical area.
+         if (oldVersion < 7) db.execSQL("ALTER TABLE points ADD COLUMN new_area_m2 REAL")
++        if (oldVersion < 8) createTimelineArchive(db)
+     }
+ 
++    private fun createTimelineArchive(db: SQLiteDatabase) {
++        db.execSQL("CREATE TABLE IF NOT EXISTS timeline_origin (_id INTEGER PRIMARY KEY CHECK(_id = 1), source TEXT NOT NULL)")
++        db.execSQL("INSERT OR IGNORE INTO timeline_origin VALUES(1,?)", arrayOf(java.util.UUID.randomUUID().toString()))
++        db.execSQL("CREATE TABLE IF NOT EXISTS timeline_archive (source TEXT NOT NULL, sequence INTEGER NOT NULL, time INTEGER NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL, accuracy REAL NOT NULL, starts_segment INTEGER NOT NULL, new_area_m2 REAL, prev_lat REAL, prev_lon REAL, prev_accuracy REAL, prev_time INTEGER, distance_m REAL NOT NULL, PRIMARY KEY(source,sequence))")
++        db.execSQL("CREATE INDEX IF NOT EXISTS timeline_archive_time ON timeline_archive(time)")
++        db.execSQL("CREATE TABLE IF NOT EXISTS timeline_archive_total (_id INTEGER PRIMARY KEY CHECK(_id = 1), meters REAL NOT NULL)")
++        db.execSQL("INSERT OR IGNORE INTO timeline_archive_total VALUES(1,0)")
++    }
++
++    @Synchronized internal fun timelineOrigin(): String = readableDatabase.rawQuery(
++        "SELECT source FROM timeline_origin WHERE _id=1", null
++    ).use { check(it.moveToFirst()); it.getString(0) }
++
++    @Synchronized internal fun timelineBackupUpper(): Long = readableDatabase.rawQuery(
++        "SELECT COALESCE(MAX(_id),0) FROM points", null
++    ).use { check(it.moveToFirst()); it.getLong(0) }
++
++    /** Read a bounded local-only page; restored records are never exported to another account. */
++    @Synchronized internal fun timelineBackupPage(after: Long, upper: Long): List<TimelineBackupRecord> {
++        val db = readableDatabase
++        val origin = timelineOrigin()
++        val records = ArrayList<TimelineBackupRecord>()
++        db.rawQuery(
++            """SELECT p._id,p.lat,p.lon,p.accuracy,p.time,p.starts_segment,p.new_area_m2,
++                q.lat,q.lon,q.accuracy,q.time FROM points p LEFT JOIN points q ON q._id=(
++                SELECT b._id FROM points b WHERE b.time <= p.time AND (b.time < p.time OR b._id < p._id)
++                ORDER BY b.time DESC,b._id DESC LIMIT 1)
++                WHERE p._id > ? AND p._id <= ? ORDER BY p._id LIMIT 512""",
++            arrayOf(after.toString(),upper.toString())
++        ).use { c ->
++            while (c.moveToNext()) {
++                val fix = TimelineFix(TrackPoint(c.getDouble(1),c.getDouble(2),c.getFloat(3),c.getLong(4)),
++                    c.getInt(5) != 0, if (c.isNull(6)) null else c.getDouble(6))
++                val prior = if (c.isNull(7)) null else TrackPoint(c.getDouble(7),c.getDouble(8),c.getFloat(9),c.getLong(10))
++                val record = TimelineBackupRecord(origin,c.getLong(0),fix,prior)
++                records.add(if (record.meters > 0.0) record else record.copy(previous=null))
++            }
++        }
++        return records
++    }
++
++    /** Merge in a separate archive. Live GPS baseline and cell/distance counters remain untouched. */
++    @Synchronized internal fun mergeTimelineBackup(records: List<TimelineBackupRecord>): Int {
++        val db = writableDatabase
++        val origin = timelineOrigin()
++        var inserted = 0
++        var meters = 0.0
++        db.beginTransaction()
++        try {
++            for (record in records) {
++                TimelineBackupCodec.validate(record)
++                if (record.source == origin) {
++                    // Local row is authoritative; a missing row with our origin means inconsistent data.
++                    check(db.rawQuery("SELECT lat,lon,accuracy,time,starts_segment,new_area_m2 FROM points WHERE _id=?",
++                        arrayOf(record.sequence.toString())).use { c ->
++                        c.moveToFirst() && record.fix == TimelineFix(
++                            TrackPoint(c.getDouble(0),c.getDouble(1),c.getFloat(2),c.getLong(3)),
++                            c.getInt(4)!=0,if(c.isNull(5)) null else c.getDouble(5))
++                    })
++                    continue
++                }
++                val existing = db.rawQuery("SELECT source,sequence,time,lat,lon,accuracy,starts_segment,new_area_m2,prev_lat,prev_lon,prev_accuracy,prev_time FROM timeline_archive WHERE source=? AND sequence=?",
++                    arrayOf(record.source,record.sequence.toString())).use { if (it.moveToFirst()) archiveRecord(it) else null }
++                if (existing != null) {
++                    check(existing == record) { "Conflicting timeline record" }
++                    continue
++                }
++                val point = record.fix.point
++                val previous = record.previous
++                db.execSQL("INSERT INTO timeline_archive VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
++                    arrayOf(record.source,record.sequence,point.time,point.lat,point.lon,point.accuracy.toDouble(),
++                        if (record.fix.startsSegment) 1 else 0,record.fix.newlyRevealedM2,
++                        previous?.lat,previous?.lon,previous?.accuracy?.toDouble(),previous?.time,record.meters))
++                inserted++
++                meters += record.meters
++            }
++            db.execSQL("UPDATE timeline_archive_total SET meters=meters+? WHERE _id=1", arrayOf(meters))
++            db.setTransactionSuccessful()
++        } finally { db.endTransaction() }
++        return inserted
++    }
++
++    private fun archivedDistance(): Double = readableDatabase.rawQuery(
++        "SELECT meters FROM timeline_archive_total WHERE _id=1", null
++    ).use { check(it.moveToFirst()); it.getDouble(0) }
++
++    private fun archiveRecord(c: android.database.Cursor) = TimelineBackupRecord(c.getString(0),c.getLong(1),
++        TimelineFix(TrackPoint(c.getDouble(3),c.getDouble(4),c.getFloat(5),c.getLong(2)),
++            c.getInt(6)!=0,if(c.isNull(7)) null else c.getDouble(7)),
++        if(c.isNull(8)) null else TrackPoint(c.getDouble(8),c.getDouble(9),c.getFloat(10),c.getLong(11)))
++
++    private fun <T> archivedRange(start: Long,end: Long, consume: (Sequence<TimelineBackupRecord>) -> T): T =
++        readableDatabase.rawQuery("SELECT source,sequence,time,lat,lon,accuracy,starts_segment,new_area_m2,prev_lat,prev_lon,prev_accuracy,prev_time FROM timeline_archive WHERE time>=? AND time<? ORDER BY source,time,sequence",
++            arrayOf(start.toString(),end.toString())).use { c ->
++            consume(sequence {
++                while (c.moveToNext()) {
++                    if (Thread.currentThread().isInterrupted) throw InterruptedException()
++                    yield(archiveRecord(c))
++                }
++            })
++        }
++
+     /** Insert a GPS fix and update the persisted distance aggregate in one transaction. */
+     @Synchronized fun add(point: TrackPoint) {
+         require(TrackMath.isValidFix(point.lat, point.lon, point.accuracy, point.time))
+@@ -343,16 +447,18 @@ class TrackStore(context: Context) : SQLiteOpenHelper(context, "earth_explorer.d
+     }
+ 
+     /** Indexed date-range query, including preceding fix for midnight attribution. */
+-    internal fun timelineMonth(month: java.time.YearMonth, zone: java.time.ZoneId): Map<java.time.LocalDate, TimelineDay> {
++    @Synchronized internal fun timelineMonth(month: java.time.YearMonth, zone: java.time.ZoneId): Map<java.time.LocalDate, TimelineDay> {
+         val start = month.atDay(1).atStartOfDay(zone).toInstant().toEpochMilli()
+         val end = month.plusMonths(1).atDay(1).atStartOfDay(zone).toInstant().toEpochMilli()
+-        return timelineRange(start, end) { previous, fixes -> TimelineMath.month(previous, fixes, month, zone) }
++        val local = timelineRange(start, end) { previous, fixes -> TimelineMath.month(previous, fixes, month, zone) }
++        return archivedRange(start,end) { TimelineMath.mergeMonth(local,it,zone) }
+     }
+ 
+-    internal fun timelineDay(date: java.time.LocalDate, zone: java.time.ZoneId): TimelineDetail {
++    @Synchronized internal fun timelineDay(date: java.time.LocalDate, zone: java.time.ZoneId): TimelineDetail {
+         val start = date.atStartOfDay(zone).toInstant().toEpochMilli()
+         val end = date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+-        return timelineRange(start, end) { previous, fixes -> TimelineMath.detail(previous, fixes, date, zone) }
++        val local = timelineRange(start, end) { previous, fixes -> TimelineMath.detail(previous, fixes, date, zone) }
++        return archivedRange(start,end) { TimelineMath.mergeDetail(local,it) }
+     }
+ 
+     @Synchronized private fun <T> timelineRange(start: Long, end: Long,
+@@ -419,7 +525,7 @@ class TrackStore(context: Context) : SQLiteOpenHelper(context, "earth_explorer.d
+         val current = readableDatabase.rawQuery(
+             "SELECT distance_meters FROM app_stats WHERE _id = 1", null
+         ).use { if (it.moveToFirst() && !it.isNull(0)) it.getDouble(0) else null }
+-        if (current != null) return current
++        if (current != null) return current + archivedDistance()
+ 
+         val db = writableDatabase
+         db.beginTransaction()
+@@ -427,7 +533,7 @@ class TrackStore(context: Context) : SQLiteOpenHelper(context, "earth_explorer.d
+             ensureDistanceStatsInitialized(db)
+             val distance = readStoredDistance(db)
+             db.setTransactionSuccessful()
+-            return distance
++            return distance + archivedDistance()
+         } finally { db.endTransaction() }
+     }
+     private fun haversine(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double =
+diff --git a/app/src/main/res/values-ja/strings.xml b/app/src/main/res/values-ja/strings.xml
+index 761ade5..858a32e 100644
+--- a/app/src/main/res/values-ja/strings.xml
++++ b/app/src/main/res/values-ja/strings.xml
+@@ -55,7 +55,7 @@
+     <string name="resume_needs_notification">状態：記録通知を許可してください</string>
+     <string name="resume_needs_location_services">状態：端末の位置情報をオンにしてください</string>
+     <string name="resume_ready">状態：有効。記録中に再起動またはアプリを更新した場合、記録を再開します。</string>
+-    <string name="resume_disclosure">MY EARTH は、端末の再起動またはアプリ更新後に足あとの記録を再開するため、アプリを閉じているときや使用していないときにも GPS の緯度・経度、精度、測定時刻を収集します。この機能に明示的に同意し、バックグラウンドでの位置情報を許可した場合に限り、再起動または更新前に記録を開始し、停止していなければ記録を再開します。元の GPS 座標と移動経路は端末内に保存され、広告や分析には使用しません。記録中は通知が表示され、アプリまたは通知から停止できます。この機能を有効にせず手動記録を利用することもできます。</string>
++    <string name="resume_disclosure">MY EARTH は、端末の再起動またはアプリ更新後に足あとの記録を再開するため、アプリを閉じているときや使用していないときにも GPS の緯度・経度、精度、測定時刻を収集します。この機能に明示的に同意し、バックグラウンドでの位置情報を許可した場合に限り、再起動または更新前に記録を開始し、停止していなければ記録を再開します。GPS 座標と移動経路は端末内に保存され、足あとのバックアップに別途同意した場合のみクラウドにも保存されます。広告や分析には使用しません。記録中は通知が表示され、アプリまたは通知から停止できます。この機能を有効にせず手動記録を利用することもできます。</string>
+     <string name="resume_accept">同意して自動再開を有効にする</string>
+     <string name="resume_disable">自動再開をオフにする</string>
+     <string name="resume_settings">設定を開く</string>
+@@ -70,7 +70,7 @@
+     <string name="setup_google">Google アカウント</string>
+     <string name="setup_google_body">アカウントに接続、または既存のアカウントを復元します。</string>
+     <string name="setup_backup">クラウドバックアップ</string>
+-    <string name="setup_backup_body">端末を変更しても公開済みの地図を保護します。</string>
++    <string name="setup_backup_body">端末を変更しても公開済みの地図と、同意した足あとを保護します。</string>
+     <string name="setup_location">位置情報の権限</string>
+     <string name="setup_location_body">記録のために正確な位置情報を許可します。</string>
+     <string name="setup_resume">再起動・更新後の自動記録</string>
+@@ -87,7 +87,7 @@
+     <string name="setup_save_failed">設定を保存できませんでした。再試行してください。</string>
+     <string name="setup_location_agree">同意して位置情報を許可</string>
+     <string name="setup_location_denied">通った道の地図を公開するには正確な位置情報が必要です。設定で許可するか、記録せずに続けてください。</string>
+-    <string name="setup_location_disclosure">MY EARTH は、記録を明示的に開始した場合にのみ GPS の緯度・経度、精度、測定時刻を収集し、現在地の表示と移動経路周辺の地図の公開に利用します。記録は停止するまで、画面が消えているときや他のアプリを使用中も Android のフォアグラウンドサービスで継続し、記録通知を表示します。元の GPS 座標、移動経路、時刻は端末内に保存されます。クラウドバックアップに別途同意した場合、公開済みの 5m 地図セルの識別子のみが Firebase に保存されます。元の GPS や時系列の移動経路はアップロードされません。地図表示のため地図タイル提供元に地図領域のリクエストを送信する場合があります。この手順では位置情報の権限のみを許可し、「記録開始」を選択するまで記録しません。再起動・更新後の自動記録には別途同意と権限が必要です。</string>
++    <string name="setup_location_disclosure">MY EARTH は、記録を明示的に開始した場合にのみ GPS の緯度・経度、精度、測定時刻を収集し、現在地の表示と移動経路周辺の地図の公開に利用します。記録は停止するまで、画面が消えているときや他のアプリを使用中も Android のフォアグラウンドサービスで継続し、記録通知を表示します。元の GPS 座標、移動経路、時刻は端末内に保存されます。地図のみのバックアップでは公開済み地図セルを Firebase に保存します。地図と足あとのバックアップに別途同意した場合に限り、GPS 座標、精度、移動経路、時刻も復元目的で保存します。地図表示のため地図タイル提供元に地図領域のリクエストを送信する場合があります。この手順では位置情報の権限のみを許可し、「記録開始」を選択するまで記録しません。再起動・更新後の自動記録には別途同意と権限が必要です。</string>
+     <string name="setup_backup_consent_title">クラウドバックアップを有効にしますか？</string>
+     <string name="setup_backup_consent_body">Google アカウントに接続するだけではバックアップは開始されません。同意すると公開済みの地図セル識別子のみがクラウドに保存されます。元の GPS 座標と時系列の移動経路はアップロードされません。既存のクラウドの地図セルと端末の地図セルは統合されます。</string>
+     <string name="setup_backup_decline">アカウント接続のみ</string>
+@@ -105,7 +105,7 @@
+     <string name="timeline_no_record">この日の端末内記録はありません</string>
+     <string name="timeline_future">未来の日付</string>
+     <string name="timeline_failed">記録を読み込めませんでした。別の日付を選択してください。</string>
+-    <string name="timeline_history_note">日付は端末のタイムゾーンに基づきます。各移動区間は終了時の測定日時に集計されます。面積はすべての公開面積の増分が確認できる場合のみ表示されます。旧バージョンでは日別の新規公開面積を記録していません。クラウドの地図バックアップでは時系列の移動経路は復元されません。</string>
++    <string name="timeline_history_note">日付は端末のタイムゾーンに基づき、移動区間は終了時の測定日時に集計されます。新規公開面積は確認可能な場合のみ表示し、複数端末の記録が混在する日は — になる場合があります。地図のみのバックアップでは日別経路を復元できません。別端末の足あとは別の記録です。</string>
+     <string name="timeline_attribution_link">OpenStreetMap contributors · ODbL — 地図ライセンスを開く</string>
+     <string name="timeline_zoom_in">拡大</string>
+     <string name="timeline_zoom_out">縮小</string>
+@@ -114,8 +114,8 @@
+     <string name="timeline_dash_note">「—」は端末内の記録から日別の数値を確認できないことを表します。0 は実測値がゼロであることを表します。旧バージョンの記録には移動距離があっても日別の正確な新規公開面積がない場合があります。</string>
+     <string name="language_japanese">日本語</string>
+     <string name="permission_required_body">移動経路の周囲12mの地図を公開するには正確な位置情報が必要です。アプリ設定で許可してから再試行してください。</string>
+-    <string name="location_disclosure_body">MY EARTH は、記録を明示的に開始した場合にのみ GPS の緯度・経度、精度、測定時刻を処理し、現在地を表示して通った道の周辺の地図を公開します。\n\n記録を停止するまで、画面が消えているときや他のアプリを使用中も Android のフォアグラウンドサービスで位置情報の記録を継続し、記録通知を表示します。\n\n元の GPS 座標と時系列の移動経路は端末内に保存します。クラウドバックアップに別途同意した場合に限り公開済みの 5m 地図セル識別子を Firebase に保存します。元の GPS や経路はアップロードされません。地図表示のためタイル提供元へ地図領域のリクエストを送信する場合があります。\n\n同意しない場合は位置情報の権限を要求せず、記録を開始しません。</string>
+-    <string name="privacy_body">MY EARTH プライバシーポリシー（0.10.58）\n運営者・お問い合わせ：MY EARTH · headjin486@gmail.com\n\n1. 取り扱う情報と目的\n記録を開始した場合、GPS の緯度・経度、精度、時刻を処理し、現在地の表示、訪問済み地図の公開、記録統計を提供します。Firebase Authentication は匿名 ID と任意の Google アカウントの連携・復元に利用します。\n\n2. 位置情報の記録\n記録は利用者が開始し、アプリまたは通知から停止できます。画面が消えているときや他のアプリを使用中もフォアグラウンドサービスで記録します。再起動後の自動再開は別途同意し、正確な位置情報、バックグラウンド位置情報、通知を許可し、再起動または更新前に記録中だった場合に限り、アプリを閉じているときや使用していないときにも位置情報を収集します。自動再開の無効化、記録の停止、権限の取り消しが可能です。\n\n3. 保存と保持\n元の GPS 座標、時刻、移動経路は端末内のアプリ専用 SQLite に保存され、クラウドの地図バックアップには送信されません。アプリデータの消去またはアンインストールにより端末内の記録は削除されます。Android の自動バックアップは無効です。別途バックアップに同意した場合のみ、公開済みの 5m 地図セル識別子を Firebase Cloud Firestore のソウルリージョンに UID ごとに保存します。新規バックアップ設定には Google 連携が必要です。旧匿名バックアップは連携するまで既存 UID に紐づきます。バックアップの無効化と削除は別の操作であり、クラウドのデータは削除を要求するまで保存されます。\n\n4. 外部サービス\nFirebase Authentication：認証とアカウント連携。Cloud Firestore：任意の地図セルバックアップ。OpenStreetMap ベースの地図提供元：地図表示のため IP アドレス、リクエストした地図領域、アクセス時刻が処理される場合があります。広告や分析目的で位置情報は収集しません。\n\n5. 利用者の選択\nAndroid の設定から権限を取り消し、アプリから記録、自動再開、バックアップを停止できます。アカウントおよびクラウドデータの削除を要求できます。端末内の記録とクラウドバックアップは別々です。\n\n6. お問い合わせ\nheadjin486@gmail.com</string>
++    <string name="location_disclosure_body">MY EARTH は、記録を明示的に開始した場合にのみ GPS の緯度・経度、精度、測定時刻を処理し、現在地を表示して通った道の周辺の地図を公開します。\n\n記録を停止するまで、画面が消えているときや他のアプリを使用中も Android のフォアグラウンドサービスで位置情報の記録を継続し、記録通知を表示します。\n\n元の GPS 座標と時系列の移動経路は端末内に保存します。地図のみのバックアップに同意した場合、公開済みの 5m 地図セル識別子を Firebase に保存します。地図と足あとに別途同意した場合に限り GPS 座標、精度、経路、時刻も復元目的で保存します。地図表示のためタイル提供元へ地図領域のリクエストを送信する場合があります。\n\n同意しない場合は位置情報の権限を要求せず、記録を開始しません。</string>
++    <string name="privacy_body">MY EARTH プライバシーポリシー（0.10.59）\n運営者・お問い合わせ：MY EARTH · headjin486@gmail.com\n\n1. 取り扱う情報と目的\n記録を開始した場合、GPS の緯度・経度、精度、時刻を処理し、現在地の表示、訪問済み地図の公開、記録統計を提供します。Firebase Authentication は匿名 ID と任意の Google アカウントの連携・復元に利用します。\n\n2. 位置情報の記録\n記録は利用者が開始し、アプリまたは通知から停止できます。画面が消えているときや他のアプリを使用中もフォアグラウンドサービスで記録します。再起動後の自動再開は別途同意し、正確な位置情報、バックグラウンド位置情報、通知を許可し、再起動または更新前に記録中だった場合に限り、アプリを閉じているときや使用していないときにも位置情報を収集します。自動再開の無効化、記録の停止、権限の取り消しが可能です。\n\n3. 保存と保持\n元の GPS 座標、時刻、移動経路は端末内のアプリ専用 SQLite に保存され、地図と足あとのバックアップに別途同意した場合のみクラウドにも保存されます。アプリデータの消去またはアンインストールにより端末内の記録は削除されます。Android の自動バックアップは無効です。地図のみのバックアップに同意した場合、公開済みの 5m 地図セル識別子を Firebase Cloud Firestore のソウルリージョンに UID ごとに保存します。足あとのバックアップに別途同意した場合、既存端末の GPS 座標、精度、測定時刻、移動経路、確認可能な新規公開面積もバックアップと復元の目的で UID ごとに Firebase に保存されます。新規バックアップ設定には Google 連携が必要です。旧匿名バックアップは連携するまで既存 UID に紐づきます。バックアップの無効化と削除は別の操作であり、クラウドのデータは削除を要求するまで保存されます。\n\n4. 外部サービス\nFirebase Authentication：認証とアカウント連携。Cloud Firestore：任意の地図および別途同意した足あとのバックアップ。OpenStreetMap ベースの地図提供元：地図表示のため IP アドレス、リクエストした地図領域、アクセス時刻が処理される場合があります。広告や分析目的で位置情報は収集しません。\n\n5. 利用者の選択\nAndroid の設定から権限を取り消し、アプリから記録、自動再開、バックアップを停止できます。アカウントおよびクラウドデータの削除を要求できます。端末内の記録とクラウドバックアップは別々です。\n\n6. お問い合わせ\nheadjin486@gmail.com</string>
+     <string name="menu_profile">マイプロフィール</string>
+     <string name="menu_account">アカウントとバックアップ</string>
+     <string name="menu_location">位置情報と記録設定</string>
+@@ -132,15 +132,15 @@
+     <string name="backup_disabled">クラウドバックアップ：オフ</string>
+     <string name="backup_now">今すぐバックアップ</string>
+     <string name="backup_off">バックアップをオフ</string>
+-    <string name="backup_off_note">自動バックアップのみ停止します。既存のクラウドデータと端末の記録は保持されます。</string>
++    <string name="backup_off_note">自動バックアップを停止します。既存のクラウドデータと端末内の記録は残ります。</string>
+     <string name="backup_connect_first">別の端末で地図を復元できるよう先に Google アカウントに接続してください。バックアップは別途同意した場合のみ開始します。</string>
+     <string name="account_restore">既存の Google アカウントから復元</string>
+-    <string name="account_restore_note">バックアップに使用した Google アカウントにログインしてください。バックアップに同意すると、そのアカウントと端末の公開済み地図セルを統合します。日別経路、GPS 履歴、時刻は復元できません。</string>
++    <string name="account_restore_note">バックアップに使用した Google アカウントにログインし、対象範囲を選択してください。クラウドと端末の記録を統合します。保存済みの足あとのみ復元できます。</string>
+     <string name="account_management">アカウント管理</string>
+     <string name="account_status">アカウントとバックアップの状態</string>
+     <string name="account_delete">アカウントとクラウドデータを削除</string>
+     <string name="backup_checking">最終バックアップを確認中…</string>
+-    <string name="backup_scope">バックアップ対象は公開済みの 5m 地図セルのみです。元の GPS 座標、時刻、日別経路、タイムライン履歴はバックアップ・復元されません。</string>
++    <string name="backup_scope">対象：公開済み地図のみ。現在、足あとは同期されません。</string>
+     <string name="resume_recommended">オンを推奨 · 未同意</string>
+     <string name="compass_north">地図を北向きに戻す</string>
+     <string name="delete_warning">MY EARTH の Firebase アカウントとすべてのクラウドバックアップを完全に削除します。復元はできません。端末内の GPS 移動記録と地図データは保持されます。</string>
+@@ -223,6 +223,15 @@
+     <string name="dashboard_area_label">公開面積</string>
+     <string name="location_permission_granted">正確な位置情報を許可済み</string>
+     <string name="account_restore_heading">復元</string>
+-    <string name="account_restore_description">地図のバックアップに使用した Google アカウントから復元できます。</string>
++    <string name="account_restore_description">バックアップに使用した Google アカウントで復元します。</string>
+     <string name="setting_configure">自動記録の設定を変更</string>
++    <string name="backup_full_consent">Google アカウントへの連携だけではバックアップは始まりません。地図のみ、または地図と足あと（GPS 座標、精度、測定時刻、日別経路、確認可能な新規公開面積）を選択し、アカウントの Firebase に保存できます。端末にある既存記録も含みます。復元時は端末の記録を上書きせず統合します。別のアカウントから復元した足あとはアップロードしません。範囲の変更やバックアップの停止によって既存のクラウドデータは削除されません。</string>
++    <string name="backup_map_only">地図のみ</string>
++    <string name="backup_map_and_timeline">地図＋足あと</string>
++    <string name="backup_change_scope">バックアップ範囲の変更</string>
++    <string name="backup_scope_full">対象：公開済み地図と足あと（日別距離、経路、時刻、確認可能な新規公開面積）</string>
++    <string name="backup_full_success">バックアップ完了：地図と足あとを同期しました。</string>
++    <string name="backup_full_partial">地図のバックアップは完了しましたが、足あとは完了していません。接続後に再試行してください。</string>
++    <string name="backup_sync_failed">バックアップを完了できませんでした。通信とアカウントを確認して再試行してください。</string>
++    <string name="backup_timeline_progress">足あとを同期中…</string>
+ </resources>
+\ No newline at end of file
+diff --git a/app/src/main/res/values-ko/strings.xml b/app/src/main/res/values-ko/strings.xml
+index 745e2fb..85ea707 100644
+--- a/app/src/main/res/values-ko/strings.xml
++++ b/app/src/main/res/values-ko/strings.xml
+@@ -11,7 +11,7 @@
+     <string name="privacy_policy">개인정보 처리방침</string>
+     <string name="language">언어 설정</string>
+     <string name="location_disclosure_title">위치 정보 사용 안내</string>
+-    <string name="location_disclosure_body">MY EARTH는 사용자가 직접 기록을 시작한 경우에만 GPS 위도·경도, 정확도, 측정 시각을 처리하여 현재 위치를 표시하고 지나간 길 주변의 지도를 공개합니다.\n\n화면이 꺼지거나 다른 앱을 사용하더라도 기록을 중지할 때까지 Android 포그라운드 서비스로 위치 기록이 계속되며 기록 알림이 표시됩니다.\n\n원본 GPS 좌표와 시간순 이동 경로는 기기 내부에 저장합니다. 별도 클라우드 백업에 동의한 경우에만 공개된 5m 지도 셀 식별자를 Firebase에 저장하며 원본 GPS와 경로는 업로드하지 않습니다. 지도 표시를 위해 지도 타일 제공자에 영역 요청이 전송될 수 있습니다.\n\n동의하지 않으면 위치 권한을 요청하거나 기록을 시작하지 않습니다.</string>
++    <string name="location_disclosure_body">MY EARTH는 사용자가 직접 기록을 시작한 경우에만 GPS 위도·경도, 정확도, 측정 시각을 처리하여 현재 위치를 표시하고 지나간 길 주변의 지도를 공개합니다.\n\n화면이 꺼지거나 다른 앱을 사용하더라도 기록을 중지할 때까지 Android 포그라운드 서비스로 위치 기록이 계속되며 기록 알림이 표시됩니다.\n\n원본 GPS 좌표와 시간순 이동 경로는 기기 내부에 저장합니다. 지도만 백업하기로 동의하면 공개된 5m 지도 셀 식별자를 Firebase에 저장합니다. 지도와 발자취 백업에 별도 동의한 경우에만 GPS 좌표, 정확도, 경로, 시각도 복원 목적으로 저장합니다. 지도 표시를 위해 지도 타일 제공자에 영역 요청이 전송될 수 있습니다.\n\n동의하지 않으면 위치 권한을 요청하거나 기록을 시작하지 않습니다.</string>
+     <string name="cancel">취소</string>
+     <string name="agree_start">동의하고 시작</string>
+     <string name="tracking_requested">● 탐험 시작 요청됨 · GPS 연결 확인 중</string>
+@@ -43,7 +43,7 @@
+     <string name="save">저장</string>
+     <string name="nickname_invalid">2~12자 문자·숫자·밑줄만 사용할 수 있습니다.</string>
+     <string name="privacy_title">MY EARTH 개인정보 처리 안내</string>
+-    <string name="privacy_body">MY EARTH 개인정보 처리방침 (0.10.58)\n운영자 및 문의: MY EARTH · headjin486@gmail.com\n\n1. 처리하는 정보와 목적\n사용자가 시작한 발자취 기록을 위해 GPS 위도·경도, 정확도, 시각을 처리하여 현재 위치, 지도 해금, 이동 통계를 제공합니다. Firebase 인증은 익명 UID 및 선택한 Google 계정 연결·복구에 이용합니다.\n\n2. 위치 기록\n기록은 사용자가 직접 시작하고 앱 또는 알림에서 종료할 수 있습니다. 화면이 꺼지거나 다른 앱을 사용하는 동안에도 포그라운드 서비스가 위치를 처리합니다. 재부팅·업데이트 후 자동 재개는 별도로 동의하고 정확한 위치·항상 허용·알림 권한을 허용한 경우에만 사용하며, 재부팅 또는 업데이트 전 기록이 진행 중이었을 때 앱이 닫혀 있거나 사용 중이 아닐 때에도 위치를 수집합니다. 자동 재개를 끄거나 기록을 종료하거나 권한을 철회할 수 있습니다.\n\n3. 저장 및 보유\n원본 GPS 좌표, 시각 및 이동 경로는 기기 내부 앱 전용 SQLite에 저장되며 클라우드 지도 백업으로 전송하지 않습니다. 앱 데이터 삭제 또는 제거 시 로컬 기록은 삭제됩니다. Android 자동 백업은 꺼져 있습니다. 별도 백업 동의 시 해금된 5m 지도 셀 식별자만 Firebase Cloud Firestore 서울 리전에 UID별로 보관합니다. 새 백업 설정에는 Google 연결이 필요하며 이전 익명 계정 백업은 연결하기 전까지 기존 UID에 귀속됩니다. 백업 끄기와 서버 백업 삭제는 별개이며, 서버 백업은 이용자가 삭제할 때까지 보유합니다.\n\n4. 외부 서비스\nFirebase Authentication: 인증 및 Google 계정 연결. Firebase Cloud Firestore: 선택적 해금 지도 셀 백업. OpenStreetMap 기반 지도 공급자: 지도 타일 요청 과정에서 IP, 요청 영역, 접속 시각 처리 가능. 광고·분석 목적으로 위치를 수집하지 않습니다.\n\n5. 이용자의 선택\nAndroid 설정에서 위치 및 알림 권한을 철회할 수 있고, 앱에서 기록·자동 재개·클라우드 백업을 끄거나 계정 및 클라우드 데이터 삭제를 요청할 수 있습니다. 서버 백업 삭제와 기기 내부 기록 삭제는 별개입니다.\n\n6. 문의\nheadjin486@gmail.com</string>
++    <string name="privacy_body">MY EARTH 개인정보 처리방침 (0.10.59)\n운영자 및 문의: MY EARTH · headjin486@gmail.com\n\n1. 처리하는 정보와 목적\n사용자가 시작한 발자취 기록을 위해 GPS 위도·경도, 정확도, 시각을 처리하여 현재 위치, 지도 해금, 이동 통계를 제공합니다. Firebase 인증은 익명 UID 및 선택한 Google 계정 연결·복구에 이용합니다.\n\n2. 위치 기록\n기록은 사용자가 직접 시작하고 앱 또는 알림에서 종료할 수 있습니다. 화면이 꺼지거나 다른 앱을 사용하는 동안에도 포그라운드 서비스가 위치를 처리합니다. 재부팅·업데이트 후 자동 재개는 별도로 동의하고 정확한 위치·항상 허용·알림 권한을 허용한 경우에만 사용하며, 재부팅 또는 업데이트 전 기록이 진행 중이었을 때 앱이 닫혀 있거나 사용 중이 아닐 때에도 위치를 수집합니다. 자동 재개를 끄거나 기록을 종료하거나 권한을 철회할 수 있습니다.\n\n3. 저장 및 보유\n원본 GPS 좌표, 시각 및 이동 경로는 기기 내부 앱 전용 SQLite에 저장되며 지도와 발자취 백업에 별도로 동의한 경우에만 클라우드에도 저장합니다. 앱 데이터 삭제 또는 제거 시 로컬 기록은 삭제됩니다. Android 자동 백업은 꺼져 있습니다. 지도만 백업하기로 동의한 경우 해금된 5m 지도 셀 식별자를 Firebase Cloud Firestore 서울 리전에 UID별로 보관합니다. 발자취 백업에 별도로 동의하면 기존 기기의 GPS 좌표, 정확도, 측정 시각, 경로와 확인 가능한 신규 공개 면적도 UID별 Firebase에 백업·복원 목적으로 보관합니다. 새 백업 설정에는 Google 연결이 필요하며 이전 익명 계정 백업은 연결하기 전까지 기존 UID에 귀속됩니다. 백업 끄기와 서버 백업 삭제는 별개이며, 서버 백업은 이용자가 삭제할 때까지 보유합니다.\n\n4. 외부 서비스\nFirebase Authentication: 인증 및 Google 계정 연결. Firebase Cloud Firestore: 선택적 지도 및 별도 동의한 발자취 백업. OpenStreetMap 기반 지도 공급자: 지도 타일 요청 과정에서 IP, 요청 영역, 접속 시각 처리 가능. 광고·분석 목적으로 위치를 수집하지 않습니다.\n\n5. 이용자의 선택\nAndroid 설정에서 위치 및 알림 권한을 철회할 수 있고, 앱에서 기록·자동 재개·클라우드 백업을 끄거나 계정 및 클라우드 데이터 삭제를 요청할 수 있습니다. 서버 백업 삭제와 기기 내부 기록 삭제는 별개입니다.\n\n6. 문의\nheadjin486@gmail.com</string>
+     <string name="brand_tagline">내가 걸어온 길, 나만의 지도가 되다.</string>\n    <string name="dashboard_menu">앱 메뉴</string>
+     <string name="dashboard_footsteps">👣 나의 발자취</string>
+     <string name="dashboard_earth_percent">지구 전체 지도 대비 %1$s</string>
+@@ -57,7 +57,7 @@
+     <string name="resume_needs_notification">상태: 기록 알림 허용 필요</string>
+     <string name="resume_needs_location_services">상태: 휴대전화 위치 기능 켜기 필요</string>
+     <string name="resume_ready">상태: 활성화됨. 기록 중 재부팅하거나 앱을 업데이트하면 자동 재개합니다.</string>
+-    <string name="resume_disclosure">MY EARTH는 재부팅·업데이트 후 자동 기록 재개를 위해 앱이 닫혀 있거나 사용 중이 아닐 때에도 위치 데이터(GPS 위도·경도, 정확도, 측정 시각)를 수집합니다. 자동 재개에 별도로 동의하고 위치 권한을 항상 허용한 경우, 재부팅 또는 앱 업데이트 전에 사용자가 시작한 기록이 계속되는 동안에만 위치를 기록합니다. 원본 GPS와 이동 경로는 기기 내부에 저장되며 광고·분석에는 사용하지 않습니다. 알림이 표시되며 앱이나 알림에서 기록을 종료할 수 있습니다. 동의하지 않아도 기존 수동 기록은 이용할 수 있습니다.</string>
++    <string name="resume_disclosure">MY EARTH는 재부팅·업데이트 후 자동 기록 재개를 위해 앱이 닫혀 있거나 사용 중이 아닐 때에도 위치 데이터(GPS 위도·경도, 정확도, 측정 시각)를 수집합니다. 자동 재개에 별도로 동의하고 위치 권한을 항상 허용한 경우, 재부팅 또는 앱 업데이트 전에 사용자가 시작한 기록이 계속되는 동안에만 위치를 기록합니다. GPS와 이동 경로는 기기 내부에 저장하며 발자취 백업에 별도로 동의한 경우에만 클라우드에도 저장합니다. 광고·분석에는 사용하지 않습니다. 알림이 표시되며 앱이나 알림에서 기록을 종료할 수 있습니다. 동의하지 않아도 기존 수동 기록은 이용할 수 있습니다.</string>
+     <string name="resume_accept">동의하고 자동 재개 켜기</string>
+     <string name="resume_disable">자동 재개 끄기</string>
+     <string name="resume_settings">설정 열기</string>
+@@ -72,7 +72,7 @@
+     <string name="setup_google">Google 계정</string>
+     <string name="setup_google_body">계정을 연결하거나 기존 계정으로 복원하세요.</string>
+     <string name="setup_backup">클라우드 백업</string>
+-    <string name="setup_backup_body">기기가 바뀌어도 해금한 지도를 보관하세요.</string>
++    <string name="setup_backup_body">기기가 바뀌어도 공개 지도와 동의한 발자취를 보관하세요.</string>
+     <string name="setup_location">위치 권한</string>
+     <string name="setup_location_body">발자취 기록을 위해 정확한 위치를 허용하세요.</string>
+     <string name="setup_resume">재부팅·업데이트 후 자동 재개</string>
+@@ -89,7 +89,7 @@
+     <string name="setup_save_failed">설정을 저장하지 못했습니다. 다시 시도해 주세요.</string>
+     <string name="setup_location_agree">동의하고 위치 허용</string>
+     <string name="setup_location_denied">지나온 길의 지도를 해금하려면 정확한 위치 권한이 필요합니다. 설정에서 허용하거나 기록 없이 계속할 수 있습니다.</string>
+-    <string name="setup_location_disclosure">MY EARTH는 사용자가 직접 기록을 시작한 경우에만 GPS 위도·경도, 정확도, 측정 시각을 수집하여 현재 위치를 표시하고 이동 경로 주변 지도를 해금합니다. 기록은 사용자가 종료할 때까지 화면이 꺼지거나 다른 앱을 사용하는 동안에도 Android 포그라운드 서비스로 계속되며 기록 알림이 표시됩니다. 원본 GPS, 이동 경로, 시각은 이 기기에 저장됩니다. 별도로 클라우드 백업에 동의한 경우에만 해금된 5m 지도 셀 식별자를 Firebase에 저장하며, 원본 GPS와 시간순 이동 경로는 업로드하지 않습니다. 지도 표시를 위해 타일 제공자에게 지도 영역 요청이 전송될 수 있습니다. 이 단계에서는 권한만 설정하며 기록 시작을 누르기 전에는 기록하지 않습니다. 재부팅 자동 재개는 별도 동의와 권한이 필요합니다.</string>
++    <string name="setup_location_disclosure">MY EARTH는 사용자가 직접 기록을 시작한 경우에만 GPS 위도·경도, 정확도, 측정 시각을 수집하여 현재 위치를 표시하고 이동 경로 주변 지도를 해금합니다. 기록은 사용자가 종료할 때까지 화면이 꺼지거나 다른 앱을 사용하는 동안에도 Android 포그라운드 서비스로 계속되며 기록 알림이 표시됩니다. 원본 GPS, 이동 경로, 시각은 이 기기에 저장됩니다. 지도만 백업하는 경우 공개 지도 셀을 Firebase에 저장합니다. 지도와 발자취 백업에 별도 동의한 경우에만 GPS 좌표, 정확도, 이동 경로, 시각도 복원 목적으로 저장합니다. 지도 표시를 위해 타일 제공자에게 지도 영역 요청이 전송될 수 있습니다. 이 단계에서는 권한만 설정하며 기록 시작을 누르기 전에는 기록하지 않습니다. 재부팅 자동 재개는 별도 동의와 권한이 필요합니다.</string>
+     <string name="setup_backup_consent_title">클라우드 백업도 사용하시겠습니까?</string>
+     <string name="setup_backup_consent_body">Google 계정 연결만으로는 백업이 시작되지 않습니다. 동의하면 해금된 지도 셀 식별자만 클라우드에 저장됩니다. 원본 GPS 좌표와 시간순 이동 경로는 업로드하지 않습니다. 기존 클라우드 지도 기록은 휴대폰의 지도 기록과 병합됩니다.</string>
+     <string name="setup_backup_decline">계정 연결만 유지</string>
+@@ -107,7 +107,7 @@
+     <string name="timeline_no_record">이 날짜의 기기 내 기록이 없습니다</string>
+     <string name="timeline_future">미래 날짜</string>
+     <string name="timeline_failed">기록을 불러오지 못했습니다. 다른 날짜를 선택해 주세요.</string>
+-    <string name="timeline_history_note">날짜는 기기 시간대 기준입니다. 이동 구간은 마지막 측정 시각의 날짜에 집계합니다. 이전 버전의 일별 신규 공개 면적은 확인할 수 없으며, 클라우드 지도 백업에는 날짜별 경로가 포함되지 않습니다.</string>
++    <string name="timeline_history_note">날짜는 기기 시간대 기준이며 이동 구간은 마지막 측정 시각의 날짜에 집계합니다. 신규 공개 면적은 확인 가능한 경우에만 표시하며 여러 기기의 기록이 섞인 날에는 —로 표시할 수 있습니다. 지도만 백업하면 날짜별 경로는 복원되지 않습니다. 서로 다른 기기의 발자취는 별개 기록입니다.</string>
+     <string-array name="timeline_weekdays">
+         <item>일</item>
+         <item>월</item>
+@@ -140,15 +140,15 @@
+     <string name="backup_disabled">클라우드 백업: 꺼짐</string>
+     <string name="backup_now">지금 백업</string>
+     <string name="backup_off">백업 끄기</string>
+-    <string name="backup_off_note">자동 백업만 중지됩니다. 기존 클라우드 데이터와 기기 내 기록은 유지됩니다.</string>
++    <string name="backup_off_note">자동 백업이 중지됩니다. 기존 클라우드 데이터와 기기 기록은 유지됩니다.</string>
+     <string name="backup_connect_first">기기 변경 시 지도를 복원하려면 먼저 Google 계정을 연결해 주세요. 별도 동의 후에만 백업이 시작됩니다.</string>
+     <string name="account_restore">기존 Google 계정으로 복원</string>
+-    <string name="account_restore_note">백업에 사용한 Google 계정에 로그인하세요. 백업 동의 후 해당 계정의 공개 지도 셀과 이 기기의 공개 셀을 병합합니다. 날짜별 경로, GPS 기록, 시각은 복원되지 않습니다.</string>
++    <string name="account_restore_note">백업에 사용한 Google 계정에 로그인하고 백업 범위를 선택하세요. 클라우드 기록과 이 기기의 기록을 병합합니다. 이전에 백업한 발자취만 복원할 수 있습니다.</string>
+     <string name="account_management">계정 관리</string>
+     <string name="account_status">계정 및 백업 상태</string>
+     <string name="account_delete">계정 및 클라우드 데이터 삭제</string>
+     <string name="backup_checking">마지막 정상 백업 확인 중…</string>
+-    <string name="backup_scope">백업 대상: 공개된 5m 지도 셀만. 원본 GPS 좌표, 시각, 날짜별 경로 및 타임라인 이력은 백업·복원되지 않습니다.</string>
++    <string name="backup_scope">백업 대상: 공개 지도만 · 발자취는 현재 동기화되지 않습니다.</string>
+     <string name="resume_recommended">ON 권장 · 아직 미동의</string>
+     <string name="compass_north">지도 방향을 북쪽으로 초기화</string>
+     <string name="delete_warning">Firebase 로그인 계정과 이 계정의 모든 MY EARTH 클라우드 백업을 영구 삭제합니다. 삭제 후 복구할 수 없습니다. 기기 내부 GPS 이동 기록과 지도 데이터는 유지됩니다.</string>
+@@ -222,6 +222,15 @@
+     <string name="dashboard_area_label">공개 면적</string>
+     <string name="location_permission_granted">정확한 위치 허용됨</string>
+     <string name="account_restore_heading">복원</string>
+-    <string name="account_restore_description">지도 백업에 사용한 Google 계정으로 복원할 수 있습니다.</string>
++    <string name="account_restore_description">백업에 사용한 Google 계정으로 복원하세요.</string>
+     <string name="setting_configure">자동 기록 설정 변경</string>
++    <string name="backup_full_consent">Google 연결만으로 백업이 시작되지 않습니다. 지도만 또는 지도와 발자취(GPS 좌표, 정확도, 측정 시각, 날짜별 경로와 확인 가능한 신규 공개 면적)를 선택하여 계정의 Firebase에 저장할 수 있습니다. 현재 기기의 기존 기록도 포함됩니다. 복원 시 기기 기록을 덮어쓰지 않고 병합합니다. 다른 계정에서 복원한 발자취는 업로드하지 않습니다. 백업 범위를 변경하거나 꺼도 이미 저장한 클라우드 데이터는 삭제되지 않습니다.</string>
++    <string name="backup_map_only">지도만 백업</string>
++    <string name="backup_map_and_timeline">지도 + 발자취</string>
++    <string name="backup_change_scope">백업 범위 변경</string>
++    <string name="backup_scope_full">백업 대상: 공개 지도 및 발자취 · 일별 이동 거리, 경로, 시각, 확인 가능한 신규 공개 면적</string>
++    <string name="backup_full_success">백업 완료: 지도와 발자취가 동기화되었습니다.</string>
++    <string name="backup_full_partial">지도 백업은 완료했지만 발자취 백업은 완료하지 못했습니다. 연결 후 다시 시도해 주세요.</string>
++    <string name="backup_sync_failed">백업을 완료하지 못했습니다. 네트워크와 계정을 확인한 후 다시 시도해 주세요.</string>
++    <string name="backup_timeline_progress">발자취 동기화 중…</string>
+ </resources>
+\ No newline at end of file
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 60cb3a9..bbbee14 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -11,7 +11,7 @@
+     <string name="privacy_policy">Privacy policy</string>
+     <string name="language">Language</string>
+     <string name="location_disclosure_title">Location data use</string>
+-    <string name="location_disclosure_body">MY EARTH processes GPS latitude, longitude, accuracy and measurement time only when you explicitly start recording, to show your position and reveal the map along your route.\n\nRecording continues while the screen is off or another app is open until you stop it, using an Android foreground service with a recording notification.\n\nRaw GPS coordinates and chronological routes are stored on this device. Only if you separately consent to cloud backup are revealed 5 m map cell IDs stored in Firebase. Raw GPS and routes are not uploaded. Map-area requests may be sent to the map tile provider.\n\nWithout consent, no location permission is requested and recording does not start.</string>
++    <string name="location_disclosure_body">MY EARTH processes GPS latitude, longitude, accuracy and measurement time only when you explicitly start recording, to show your position and reveal the map along your route.\n\nRecording continues while the screen is off or another app is open until you stop it, using an Android foreground service with a recording notification.\n\nRaw GPS coordinates and chronological routes are stored on this device. With map-only backup consent, revealed 5 m map cell IDs are stored in Firebase. GPS coordinates, accuracy, routes and timestamps are uploaded for restoration only if you separately choose map and footsteps backup. Map-area requests may be sent to the map tile provider.\n\nWithout consent, no location permission is requested and recording does not start.</string>
+     <string name="cancel">Cancel</string>
+     <string name="agree_start">Agree and start</string>
+     <string name="tracking_requested">● Exploration start requested · waiting for GPS</string>
+@@ -43,7 +43,7 @@
+     <string name="save">Save</string>
+     <string name="nickname_invalid">Use 2–12 letters, numbers, or underscores.</string>
+     <string name="privacy_title">MY EARTH Privacy Notice</string>
+-    <string name="privacy_body">MY EARTH Privacy Policy (0.10.58)\nOperator and inquiries: MY EARTH · headjin486@gmail.com\n\n1. Data and purpose\nWhen you start recording, GPS latitude, longitude, accuracy and time are processed to show your position, reveal visited map areas and calculate recording statistics. Firebase Authentication supports anonymous IDs and optional Google account linking and recovery.\n\n2. Location recording\nYou start recording yourself and can stop in the app or notification. The foreground service records while the screen is off or another app is open. Optional reboot or app-update auto-resume collects location even when the app is closed or not in use, only if you separately consent, allow precise and background location and notifications, and recording was active before reboot or update. Disable auto-resume, stop recording or revoke permissions at any time.\n\n3. Storage and retention\nRaw GPS coordinates, timestamps and routes stay in app-private SQLite and are not sent to the cloud map backup. Clearing app data or uninstalling deletes local records. Android automatic backup is disabled. Only unlocked 5 m map cell IDs are stored in Firebase Cloud Firestore\'s Seoul region by UID, when you separately opt in to backup. New backup setup requires Google linking; older anonymous backups remain tied to their existing UID until linked. Disabling backup does not delete existing cloud data; it is retained until you request deletion.\n\n4. External services\nFirebase Authentication: authentication and account linking. Cloud Firestore: optional cell backup. OpenStreetMap-based tile provider: IP address, requested tile areas and access times may be processed for map display. Location is not collected for advertising or analytics.\n\n5. Your choices\nRevoke permissions in Android settings; stop recording or disable auto-resume and backup in the app. You may request deletion of your account and cloud data. Local history and cloud backups are separate.\n\n6. Contact\nheadjin486@gmail.com</string>
++    <string name="privacy_body">MY EARTH Privacy Policy (0.10.59)\nOperator and inquiries: MY EARTH · headjin486@gmail.com\n\n1. Data and purpose\nWhen you start recording, GPS latitude, longitude, accuracy and time are processed to show your position, reveal visited map areas and calculate recording statistics. Firebase Authentication supports anonymous IDs and optional Google account linking and recovery.\n\n2. Location recording\nYou start recording yourself and can stop in the app or notification. The foreground service records while the screen is off or another app is open. Optional reboot or app-update auto-resume collects location even when the app is closed or not in use, only if you separately consent, allow precise and background location and notifications, and recording was active before reboot or update. Disable auto-resume, stop recording or revoke permissions at any time.\n\n3. Storage and retention\nGPS coordinates, timestamps and routes stay in app-private SQLite unless you explicitly choose map and footsteps backup. Clearing app data or uninstalling deletes local records. Android automatic backup is disabled. With map-only consent, unlocked 5 m map cell IDs are stored in Firebase Cloud Firestore\'s Seoul region by UID, when you separately opt in to backup. If you separately choose footsteps backup, GPS coordinates, accuracy, measurement timestamps, route segments and known daily reveal contributions are also stored under your Firebase UID for backup and restoration. Existing device records are included. New backup setup requires Google linking; older anonymous backups remain tied to their existing UID until linked. Disabling backup does not delete existing cloud data; it is retained until you request deletion.\n\n4. External services\nFirebase Authentication: authentication and account linking. Cloud Firestore: optional map and separately consented footsteps backup. OpenStreetMap-based tile provider: IP address, requested tile areas and access times may be processed for map display. Location is not collected for advertising or analytics.\n\n5. Your choices\nRevoke permissions in Android settings; stop recording or disable auto-resume and backup in the app. You may request deletion of your account and cloud data. Local history and cloud backups are separate.\n\n6. Contact\nheadjin486@gmail.com</string>
+     <string name="brand_tagline">YOUR FOOTSTEPS. YOUR WORLD.</string>\n    <string name="dashboard_menu">App menu</string>
+     <string name="dashboard_footsteps">👣 My footsteps</string>
+     <string name="dashboard_earth_percent">Earth map share: %1$s</string>
+@@ -57,7 +57,7 @@
+     <string name="resume_needs_notification">Status: recording notifications must be allowed</string>
+     <string name="resume_needs_location_services">Status: turn on device location</string>
+     <string name="resume_ready">Status: enabled. Recording resumes after a reboot or app update if it was active.</string>
+-    <string name="resume_disclosure">MY EARTH collects location data (GPS latitude, longitude, accuracy and measurement time) to resume your footstep recording after a device reboot or app update even when the app is closed or not in use. If you explicitly enable this feature and allow background location, recording resumes only if you had started it before rebooting or updating and had not stopped it. Raw GPS and routes stay on your device and are not used for ads or analytics. A recording notification is shown; you can stop in the app or notification. You can keep using manual recording without enabling this feature.</string>
++    <string name="resume_disclosure">MY EARTH collects location data (GPS latitude, longitude, accuracy and measurement time) to resume your footstep recording after a device reboot or app update even when the app is closed or not in use. If you explicitly enable this feature and allow background location, recording resumes only if you had started it before rebooting or updating and had not stopped it. GPS and routes stay on your device unless you separately choose footsteps backup; they are not used for ads or analytics. A recording notification is shown; you can stop in the app or notification. You can keep using manual recording without enabling this feature.</string>
+     <string name="resume_accept">Agree and enable auto-resume</string>
+     <string name="resume_disable">Disable auto-resume</string>
+     <string name="resume_settings">Open settings</string>
+@@ -72,7 +72,7 @@
+     <string name="setup_google">Google account</string>
+     <string name="setup_google_body">Connect or restore an existing account.</string>
+     <string name="setup_backup">Cloud backup</string>
+-    <string name="setup_backup_body">Keep your revealed map safe across devices.</string>
++    <string name="setup_backup_body">Keep your revealed map and, with consent, your footsteps safe across devices.</string>
+     <string name="setup_location">Location permissions</string>
+     <string name="setup_location_body">Allow precise location for recording.</string>
+     <string name="setup_resume">Resume after reboot</string>
+@@ -89,7 +89,7 @@
+     <string name="setup_save_failed">Setup could not be saved. Please try again.</string>
+     <string name="setup_location_agree">Agree and allow location</string>
+     <string name="setup_location_denied">Precise location is needed to reveal the map along your route. You can allow it in settings or continue without recording.</string>
+-    <string name="setup_location_disclosure">MY EARTH collects GPS latitude, longitude, accuracy and measurement time only when you explicitly start recording, to show your position and reveal the map around your route. Recording can continue while the screen is off or another app is open, until you stop it, using an Android foreground service with a recording notification. Raw GPS, routes and times stay on this device. If you separately consent to cloud backup, only revealed 5 m map cell IDs are saved to Firebase. Raw GPS and chronological routes are not uploaded. Map display may send map-area requests to the tile provider. This step only grants location permission; no recording starts until you choose Start recording. Auto-resume after reboot requires separate consent and permissions.</string>
++    <string name="setup_location_disclosure">MY EARTH collects GPS latitude, longitude, accuracy and measurement time only when you explicitly start recording, to show your position and reveal the map around your route. Recording can continue while the screen is off or another app is open, until you stop it, using an Android foreground service with a recording notification. GPS, routes and times are saved on this device. Map-only backup stores revealed map cells; only separate consent to map and footsteps backup allows GPS coordinates, accuracy, routes and timestamps to be stored in Firebase for recovery. Map display may send map-area requests to the tile provider. This step only grants location permission; no recording starts until you choose Start recording. Auto-resume after reboot requires separate consent and permissions.</string>
+     <string name="setup_backup_consent_title">Enable cloud backup?</string>
+     <string name="setup_backup_consent_body">Connecting Google alone does not start backup. If you agree, only revealed map cell IDs are stored in the cloud. Raw GPS coordinates and chronological routes are not uploaded. Existing cloud map cells are merged with local map cells.</string>
+     <string name="setup_backup_decline">Keep account only</string>
+@@ -107,7 +107,7 @@
+     <string name="timeline_no_record">No local records for this date</string>
+     <string name="timeline_future">Future date</string>
+     <string name="timeline_failed">Could not load records. Please try another date.</string>
+-    <string name="timeline_history_note">Dates use your device time zone. Each accepted movement segment belongs to its ending fix. Area is shown only when every reveal contribution is known; earlier versions did not record these dates. Cloud map backup does not restore chronological routes.</string>
++    <string name="timeline_history_note">Dates use the device time zone. Movement belongs to the ending fix. New area is shown only when known; days with multiple recording sources may show —. A map-only backup does not restore chronological routes. Footsteps saved by different devices are separate records.</string>
+     <string-array name="timeline_weekdays">
+         <item>Sun</item>
+         <item>Mon</item>
+@@ -143,12 +143,12 @@
+     <string name="backup_off_note">Automatic backup stops. Existing cloud data and records on this device remain.</string>
+     <string name="backup_connect_first">Connect Google first so you can recover your map on another device. Backup starts only if you separately agree.</string>
+     <string name="account_restore">Restore from existing Google account</string>
+-    <string name="account_restore_note">Sign in to the Google account used for backup. If you agree to backup, its revealed cells and this device’s revealed cells will be merged. Daily routes, GPS history and timestamps cannot be restored.</string>
++    <string name="account_restore_note">Sign in to the Google account used for backup. Choose the backup scope; cloud records are merged with this device’s records. Footsteps can be restored only if they were backed up.</string>
+     <string name="account_management">Manage account</string>
+     <string name="account_status">Account and backup status</string>
+     <string name="account_delete">Delete account and cloud data</string>
+     <string name="backup_checking">Checking last successful backup…</string>
+-    <string name="backup_scope">Backup includes revealed 5 m map cells only. GPS coordinates, timestamps, daily routes and timeline history are not backed up or restored.</string>
++    <string name="backup_scope">Includes revealed map cells only. Footsteps are not currently synchronized.</string>
+     <string name="resume_recommended">ON recommended · not enabled yet</string>
+     <string name="compass_north">Reset map to north</string>
+     <string name="delete_warning">This permanently deletes the MY EARTH Firebase account and all its cloud backups. They cannot be recovered. GPS and map records on this device are retained.</string>
+@@ -222,6 +222,15 @@
+     <string name="dashboard_area_label">Revealed area</string>
+     <string name="location_permission_granted">Precise location allowed</string>
+     <string name="account_restore_heading">Restore</string>
+-    <string name="account_restore_description">Use the Google account that holds your map backup.</string>
++    <string name="account_restore_description">Use the Google account that holds your backup.</string>
+     <string name="setting_configure">Configure auto-resume</string>
++    <string name="backup_full_consent">Google sign-in alone does not enable backup. Choose map only, or include footsteps (GPS coordinates, accuracy, timestamps, daily routes and known reveal area) in your account’s Firebase backup. Existing records on this device will be included. Restoring merges records without replacing local history. Records restored from another account are not uploaded. Changing the scope or stopping backup does not delete data already stored in the cloud.</string>
++    <string name="backup_map_only">Map only</string>
++    <string name="backup_map_and_timeline">Map + footsteps</string>
++    <string name="backup_change_scope">Change backup scope</string>
++    <string name="backup_scope_full">Includes revealed map cells and footsteps: daily distance, routes, timestamps and known new area.</string>
++    <string name="backup_full_success">Backup complete: map and footsteps synchronized.</string>
++    <string name="backup_full_partial">Map backup completed, but footsteps backup could not finish. Retry when connected.</string>
++    <string name="backup_sync_failed">Backup could not finish. Check your connection and account, then try again.</string>
++    <string name="backup_timeline_progress">Synchronizing footsteps…</string>
+ </resources>
+\ No newline at end of file
+diff --git a/app/src/test/java/com/earthunlock/app/TimelineBackupTest.kt b/app/src/test/java/com/earthunlock/app/TimelineBackupTest.kt
+new file mode 100644
+index 0000000..74b9951
+--- /dev/null
++++ b/app/src/test/java/com/earthunlock/app/TimelineBackupTest.kt
+@@ -0,0 +1,62 @@
++package com.earthunlock.app
++
++import org.junit.Assert.*
++import org.junit.Test
++import java.time.LocalDate
++import java.time.YearMonth
++import java.time.ZoneId
++
++class TimelineBackupTest {
++    private val source = "aa000000-0000-0000-0000-000000000001"
++    private val other = "aa000000-0000-0000-0000-000000000002"
++    private val zone = ZoneId.of("Asia/Seoul")
++    private val day = LocalDate.of(2026,11,30)
++    private val start = day.atStartOfDay(zone).toInstant().toEpochMilli()
++    private val prior = TrackPoint(36.1,128.0,5f,start-5000)
++    private val a = TrackPoint(36.1001,128.0,5f,start+5000)
++    private val b = TrackPoint(36.1002,128.0,6f,start+15000)
++    private val c = TrackPoint(36.1003,128.0,5f,start+25000)
++    private val records = listOf(
++        TimelineBackupRecord(source,1,TimelineFix(a,false,null),prior),
++        TimelineBackupRecord(source,2,TimelineFix(b,false,0.0),a),
++        TimelineBackupRecord(source,3,TimelineFix(c,true,20.0),null)
++    )
++
++    @Test fun exactRoundTripWithBoundariesAndUnknownArea() {
++        val payload = TimelineBackupCodec.encode(records)
++        assertEquals(records,TimelineBackupCodec.decode(payload,3))
++        assertEquals(payload,TimelineBackupCodec.encode(records))
++        assertEquals(73,TimelineBackupCodec.documentId(payload).length)
++        val original = TimelineMath.detail(prior,records.asSequence().map { it.fix },day,zone)
++        val restored = TimelineMath.mergeDetail(TimelineDetail(null,emptyList()),records.asSequence())
++        assertEquals(original,restored)
++        assertNull(restored.summary!!.newAreaM2)
++        assertEquals(2,restored.segments.size)
++        assertEquals(restored.summary,TimelineMath.mergeMonth(emptyMap(),records.asSequence(),zone).getValue(day))
++    }
++
++    @Test fun sourcesNeverConnectAndAreaIsNotDoubleCounted() {
++        val remote = records[1].copy(source=other)
++        val data = TimelineMath.mergeDetail(TimelineDetail(null,emptyList()),sequenceOf(records[1],remote))
++        assertEquals(2,data.segments.size)
++        assertEquals(records[1].meters * 2,data.summary!!.distanceMeters,0.001)
++        assertNull(data.summary.newAreaM2)
++        assertEquals(0.0,TimelineMath.mergeDetail(TimelineDetail(null,emptyList()),sequenceOf(remote)).summary!!.newAreaM2!!,0.0)
++    }
++
++    @Test fun invalidPayloadRejected() {
++        fun rejects(block: () -> Unit) { try { block(); fail("Invalid payload accepted") } catch (_: IllegalArgumentException) {} }
++        rejects { TimelineBackupCodec.encode(listOf(records[0],records[0])) }
++        rejects { TimelineBackupCodec.encode(listOf(records[0].copy(fix=TimelineFix(a.copy(lat=Double.NaN),false,null)))) }
++        rejects { TimelineBackupCodec.encode(listOf(records[0].copy(fix=TimelineFix(a,true,null)))) }
++        rejects { TimelineBackupCodec.encode(List(513) { records[0].copy(sequence=it+1L) }) }
++        rejects { TimelineBackupCodec.decode(TimelineBackupCodec.encode(records),2) }
++    }
++
++    @Test fun coverageHandlesHolesAndRetries() {
++        val coverage = TimelineCoverage()
++        listOf(5L,1L,3L,2L,3L).forEach { coverage.add(it) }
++        assertTrue(1L in coverage); assertTrue(3L in coverage); assertFalse(4L in coverage)
++        coverage.add(4); assertTrue((1L..5L).all { it in coverage }); assertFalse(6L in coverage)
++    }
++}
+diff --git a/scripts/verify-play-release-policy.py b/scripts/verify-play-release-policy.py
+index 9f56376..0b25ec5 100644
+--- a/scripts/verify-play-release-policy.py
++++ b/scripts/verify-play-release-policy.py
+@@ -37,12 +37,16 @@ assert "R.string.delete_failed" in activity
+ consent_start = activity.index("private fun confirmCloudBackupOptIn(")
+ consent_end = activity.index("private fun startGoogleRecoveryFlow(", consent_start)
+ consent = activity[consent_start:consent_end]
+-assert '.setPositiveButton(R.string.setup_backup_accept)' in consent
++assert '.setNeutralButton(R.string.backup_map_only)' in consent
+ assert consent.count("FirebaseBackupManager.setEnabled(this, true)") == 1
++assert '.setPositiveButton(R.string.backup_map_and_timeline)' in consent
++assert consent.count("FirebaseBackupManager.enableTimeline(this)") == 1
++assert "FirebaseBackupManager.disableTimeline(this)" in consent
+ google_start = activity.index("override fun onActivityResult(")
+ google_end = activity.index("private fun confirmAccountDeletion()", google_start)
+ google_flow = activity[google_start:google_end]
+ assert "FirebaseBackupManager.setEnabled(this, true)" not in google_flow
++assert "FirebaseBackupManager.enableTimeline(" not in google_flow
+ assert google_flow.count("confirmCloudBackupOptIn()") >= 3
+ assert '.setNegativeButton(R.string.setup_backup_decline) { _, _ ->' in consent
+ assert 'FirebaseBackupManager.setEnabled(this, false)' in consent
+@@ -53,8 +57,8 @@ assert restore.index("FirebaseBackupManager.setEnabled(this, false)") < restore.
+ 
+ 
+ assert 'collection("exploration_backups").document(user.uid).collection("chunks")' in manager
+-assert 'versionCode = 111' in gradle
+-assert 'versionName = "0.10.58"' in gradle
++assert 'versionCode = 112' in gradle
++assert 'versionName = "0.10.59"' in gradle
+ assert 'isMinifyEnabled = true' in gradle
+ assert 'isShrinkResources = true' in gradle
+ assert 'proguard-android-optimize.txt' in gradle
+diff --git a/scripts/verify-timeline.py b/scripts/verify-timeline.py
+index 238ac24..d4e52be 100644
+--- a/scripts/verify-timeline.py
++++ b/scripts/verify-timeline.py
+@@ -6,7 +6,7 @@ store = (src / "TrackStore.kt").read_text()
+ activity = (src / "MainActivity.kt").read_text()
+ timeline = (src / "TimelineActivity.kt").read_text()
+ service = (src / "LocationTrackingService.kt").read_text()
+-assert 'SQLiteOpenHelper(context, "earth_explorer.db", null, 7)' in store
++assert 'SQLiteOpenHelper(context, "earth_explorer.db", null, 8)' in store
+ assert 'ALTER TABLE points ADD COLUMN new_area_m2 REAL' in store
+ assert 'UPDATE points SET new_area_m2 = ? WHERE _id = ?' in store
+ assert 'recordToolsColumn.addView(timelineButton' in activity
+@@ -30,4 +30,4 @@ for folder in ('values','values-ko','values-ja'):
+ assert 'timeline_history_summary' not in timeline
+ assert 'header.addView(info' in timeline
+ assert 'coerceIn(254, 288)' in timeline
+-print("Timeline static checks passed: v7 additive migration, badge removal, localized calendar, existing GPS and backup actions retained.")
++print("Timeline static checks passed: v8 additive migration, badge removal, localized calendar, existing GPS and backup actions retained.")

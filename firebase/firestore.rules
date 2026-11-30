@@ -21,12 +21,41 @@ service cloud.firestore {
         && request.resource.data.updatedAt is timestamp;
     }
 
-    // Only revealed 5 m grid-cell identifiers are stored. Never store raw GPS tracks.
+    function googleLinked() {
+      return signedIn() && request.auth.token.firebase.identities.keys().hasAny(['google.com']);
+    }
+    function validTimelineChunk() {
+      return request.resource.data.keys().hasOnly(['formatVersion','payload','recordCount','updatedAt'])
+        && request.resource.data.keys().hasAll(['formatVersion','payload','recordCount','updatedAt'])
+        && request.resource.data.formatVersion is int
+        && request.resource.data.formatVersion == 2
+        && request.resource.data.payload is string
+        && request.resource.data.payload.size() > 0
+        && request.resource.data.payload.size() <= 160000
+        && request.resource.data.recordCount is int
+        && request.resource.data.recordCount >= 1
+        && request.resource.data.recordCount <= 512
+        && request.resource.data.updatedAt is timestamp;
+    }
+    function validTimelineStatus() {
+      return request.resource.data.keys().hasOnly(['kind','updatedAt'])
+        && request.resource.data.keys().hasAll(['kind','updatedAt'])
+        && request.resource.data.kind == 'timeline_backup_status'
+        && request.resource.data.updatedAt is timestamp;
+    }
+
+    // Legacy map chunks coexist with optional, immutable, Google-linked timeline chunks.
     match /exploration_backups/{uid}/chunks/{chunkId} {
       allow read, delete: if owns(uid);
-      // Cell payloads and the timestamp-only status marker have separate schemas.
       allow create, update: if owns(uid)
-        && (validBackupChunk() || validBackupStatus());
+        && !chunkId.matches('timeline_.*')
+        && chunkId != '_timeline_backup_status'
+        && ((chunkId == '_backup_status' && validBackupStatus())
+            || (chunkId != '_backup_status' && validBackupChunk()));
+      allow create: if owns(uid) && googleLinked()
+        && chunkId.matches('timeline_[0-9a-f]{64}') && validTimelineChunk();
+      allow create, update: if owns(uid) && googleLinked()
+        && chunkId == '_timeline_backup_status' && validTimelineStatus();
     }
   }
 }

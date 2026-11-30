@@ -66,3 +66,35 @@ test("backup schema rejects unsupported versions and unexpected fields", async (
     formatVersion: 1, payload: "data", updatedAt: serverTimestamp(), rawGps: [36.5, 127.8]
   }));
 });
+
+test("Google-linked owner alone can create bounded immutable timeline chunks", async () => {
+  const claims = { firebase: { sign_in_provider: "google.com", identities: { "google.com": ["test-google-id"] } } };
+  const owner = env.authenticatedContext("timeline-owner", claims).firestore();
+  const anonymous = env.authenticatedContext("timeline-owner", {firebase:{sign_in_provider:"anonymous",identities:{}}}).firestore();
+  const stranger = env.authenticatedContext("timeline-stranger", claims).firestore();
+  const unauth = env.unauthenticatedContext().firestore();
+  const ref = (db, id) => doc(db,"exploration_backups","timeline-owner","chunks",id);
+  const id = "timeline_" + "a".repeat(64);
+  const payload = {formatVersion:2,payload:"synthetic-compressed-route",recordCount:2,updatedAt:serverTimestamp()};
+  await assertFails(setDoc(ref(anonymous,id),payload));
+  await assertFails(setDoc(ref(stranger,id),payload));
+  await assertFails(setDoc(ref(unauth,id),payload));
+  await assertFails(setDoc(ref(owner,"timeline_bad"),payload));
+  await assertFails(setDoc(ref(owner,id),{...payload,recordCount:513}));
+  await assertFails(setDoc(ref(owner,id),{...payload,payload:"x".repeat(160001)}));
+  await assertFails(setDoc(ref(owner,id),{...payload,rawCoordinates:[1,2]}));
+  await assertSucceeds(setDoc(ref(owner,id),payload));
+  await assertSucceeds(getDoc(ref(owner,id)));
+  await assertFails(getDoc(ref(stranger,id)));
+  await assertFails(getDoc(ref(unauth,id)));
+  await assertFails(setDoc(ref(owner,id),{...payload,recordCount:1}));
+  await assertFails(setDoc(ref(owner,id),{formatVersion:1,payload:"overwrite",updatedAt:serverTimestamp()}));
+  const marker = "_timeline_backup_status";
+  const mark = {kind:"timeline_backup_status",updatedAt:serverTimestamp()};
+  await assertFails(setDoc(ref(anonymous,marker),mark));
+  await assertSucceeds(setDoc(ref(owner,marker),mark));
+  await assertSucceeds(setDoc(ref(owner,marker),mark));
+  await assertFails(deleteDoc(ref(stranger,id)));
+  await assertSucceeds(deleteDoc(ref(owner,id)));
+  await assertSucceeds(deleteDoc(ref(owner,marker)));
+});
