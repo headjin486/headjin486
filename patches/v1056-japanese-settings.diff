@@ -1,0 +1,1799 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 3d0d9f4..f52b52a 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -24,8 +24,8 @@ android {
+         applicationId = "com.earthunlock.app"
+         minSdk = 26
+         targetSdk = 36
+-        versionCode = 108
+-        versionName = "0.10.55"
++        versionCode = 109
++        versionName = "0.10.56"
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+     testBuildType = "release"
+diff --git a/app/src/main/java/com/earthunlock/app/AppLocale.kt b/app/src/main/java/com/earthunlock/app/AppLocale.kt
+index 72c21ba..4ccad19 100644
+--- a/app/src/main/java/com/earthunlock/app/AppLocale.kt
++++ b/app/src/main/java/com/earthunlock/app/AppLocale.kt
+@@ -9,6 +9,7 @@ internal object AppLocale {
+     const val SYSTEM = "system"
+     const val KOREAN = "ko"
+     const val ENGLISH = "en"
++    const val JAPANESE = "ja"
+ 
+     fun wrap(base: Context): Context {
+         val selected = base.getSharedPreferences("app_settings", Context.MODE_PRIVATE)
+@@ -16,12 +17,16 @@ internal object AppLocale {
+         val locale = when (selected) {
+             KOREAN -> Locale.forLanguageTag(KOREAN)
+             ENGLISH -> Locale.forLanguageTag(ENGLISH)
++            JAPANESE -> Locale.forLanguageTag(JAPANESE)
+             else -> {
+                 val system = if (android.os.Build.VERSION.SDK_INT >= 24)
+                     base.resources.configuration.locales[0]
+                 else @Suppress("DEPRECATION") base.resources.configuration.locale
+-                if (system.language == KOREAN) Locale.forLanguageTag(KOREAN)
+-                else Locale.forLanguageTag(ENGLISH)
++                when (system.language) {
++                    KOREAN -> Locale.forLanguageTag(KOREAN)
++                    JAPANESE -> Locale.forLanguageTag(JAPANESE)
++                    else -> Locale.forLanguageTag(ENGLISH)
++                }
+             }
+         }
+         Locale.setDefault(locale)
+diff --git a/app/src/main/java/com/earthunlock/app/FirebaseBackupManager.kt b/app/src/main/java/com/earthunlock/app/FirebaseBackupManager.kt
+index b01c091..ffc09e5 100644
+--- a/app/src/main/java/com/earthunlock/app/FirebaseBackupManager.kt
++++ b/app/src/main/java/com/earthunlock/app/FirebaseBackupManager.kt
+@@ -41,42 +41,42 @@ object FirebaseBackupManager {
+         onStatus: (String) -> Unit = {}
+     ) {
+         if (!isEnabled(context)) {
+-            onStatus("클라우드 백업이 꺼져 있습니다.")
++            onStatus(context.getString(R.string.backup_is_off))
+             return
+         }
+         val now = SystemClock.elapsedRealtime()
+         if (!force && now - lastSyncAt < MIN_SYNC_INTERVAL_MS) {
+-            onStatus("최근 백업 이후 5분이 지나지 않아 자동 백업을 건너뛰었습니다.")
++            onStatus(context.getString(R.string.backup_recent))
+             return
+         }
+         if (!busy.compareAndSet(false, true)) {
+-            onStatus("이미 클라우드 백업이 진행 중입니다.")
++            onStatus(context.getString(R.string.backup_busy))
+             return
+         }
+         lastSyncAt = now
+-        onStatus("백업 시작: Google 계정 인증 확인 중…")
++        onStatus(context.getString(R.string.backup_begin))
+         try {
+             val auth = FirebaseAuth.getInstance()
+             val existingUser = auth.currentUser
+             if (existingUser != null) {
+-                syncForUid(existingUser.uid, store, onStatus)
++                syncForUid(context, existingUser.uid, store, onStatus)
+             } else {
+                 auth.signInAnonymously()
+                     .addOnSuccessListener { result ->
+                         val uid = result.user?.uid
+                         if (uid.isNullOrBlank()) {
+                             busy.set(false)
+-                            onStatus("백업 실패: Firebase 사용자 인증 정보를 확인할 수 없습니다.")
+-                        } else syncForUid(uid, store, onStatus)
++                            onStatus(context.getString(R.string.backup_no_auth))
++                        } else syncForUid(context, uid, store, onStatus)
+                     }
+                     .addOnFailureListener { error ->
+                         busy.set(false)
+-                        onStatus("백업 실패: Firebase 인증 오류 - ${error.localizedMessage ?: error.javaClass.simpleName}")
++                        onStatus(context.getString(R.string.backup_auth_error, error.localizedMessage ?: error.javaClass.simpleName))
+                     }
+             }
+         } catch (error: Exception) {
+             busy.set(false)
+-            onStatus("백업 실패: ${error.localizedMessage ?: error.javaClass.simpleName}")
++            onStatus(context.getString(R.string.backup_error, error.localizedMessage ?: error.javaClass.simpleName))
+         }
+     }
+ 
+@@ -85,15 +85,15 @@ object FirebaseBackupManager {
+      * Existing backup documents are immutable; each new delta chunk gets a
+      * deterministic content-hash ID so a retry does not create duplicate chunks.
+      */
+-    private fun syncForUid(uid: String, store: TrackStore, onStatus: (String) -> Unit) {
++    private fun syncForUid(context: Context, uid: String, store: TrackStore, onStatus: (String) -> Unit) {
+         if (uid.isBlank()) {
+             busy.set(false)
+-            onStatus("백업 실패: 계정 식별자가 비어 있습니다.")
++            onStatus(context.getString(R.string.backup_bad_uid))
+             return
+         }
+         val chunks = FirebaseFirestore.getInstance()
+             .collection("exploration_backups").document(uid).collection("chunks")
+-        onStatus("기존 클라우드 기록 확인 중…")
++        onStatus(context.getString(R.string.backup_lookup))
+         chunks.get()
+             .addOnSuccessListener { snapshot ->
+                 worker.execute {
+@@ -106,7 +106,7 @@ object FirebaseBackupManager {
+                             cloudCells.addAll(decode(payload))
+                         }
+ 
+-                        onStatus("기존 기록 ${cloudCells.size}개 확인. 휴대폰 기록과 병합 중…")
++                        onStatus(context.getString(R.string.backup_merge, cloudCells.size))
+                         val restored = store.mergeExploredCells(cloudCells)
+                         val localCells = store.exportExploredCells()
+                         val cloudCellSet = cloudCells.toHashSet()
+@@ -114,7 +114,7 @@ object FirebaseBackupManager {
+                         val existingDocumentIds = snapshot.documents.map { it.id }.toHashSet()
+ 
+                         onStatus(
+-                            "전체 지도 기록 ${localCells.size}개 중 새 기록 ${missingCells.size}개만 클라우드에 추가 중…"
++                            context.getString(R.string.backup_delta, localCells.size, missingCells.size)
+                         )
+ 
+                         val writes = ArrayList<com.google.android.gms.tasks.Task<Void>>()
+@@ -150,46 +150,40 @@ object FirebaseBackupManager {
+                                 .addOnFailureListener { error ->
+                                     busy.set(false)
+                                     onStatus(
+-                                        "지도 기록 저장은 완료됐지만 백업 시각 기록에 실패했습니다: " +
+-                                            (error.localizedMessage ?: error.toString())
++                                        context.getString(R.string.backup_time_error, error.localizedMessage ?: error.toString())
+                                     )
+                                 }
+                         }
+ 
+                         if (writes.isEmpty()) {
+                             finishSuccessfulBackup(
+-                                "백업 완료: 전체 지도 기록 " + localCells.size +
+-                                    "개가 이미 클라우드와 동기화되어 있습니다. 백업 확인 시각을 갱신했습니다."
++                                context.getString(R.string.backup_synced, localCells.size)
+                             )
+                         } else {
+                             com.google.android.gms.tasks.Tasks.whenAll(writes)
+                                 .addOnCompleteListener { task ->
+                                     if (task.isSuccessful) {
+                                         finishSuccessfulBackup(
+-                                            "백업 완료: 전체 " + localCells.size +
+-                                                "개 중 새 기록 " + missingCells.size +
+-                                                "개를 추가 저장했습니다. 클라우드 기록 " +
+-                                                cloudCells.size + "개 중 " + restored + "개를 복원했습니다."
++                                            context.getString(R.string.backup_success, localCells.size, missingCells.size, cloudCells.size, restored)
+                                         )
+                                     } else {
+                                         busy.set(false)
+                                         val error = task.exception
+                                         onStatus(
+-                                            "백업 실패: 클라우드 저장 오류 - " +
+-                                                (error?.localizedMessage ?: error.toString())
++                                            context.getString(R.string.backup_write_error, error?.localizedMessage ?: error.toString())
+                                         )
+                                     }
+                                 }
+                         }
+                     } catch (error: Exception) {
+                         busy.set(false)
+-                        onStatus("백업 실패: 기록 처리 오류 - ${error.localizedMessage ?: error.javaClass.simpleName}")
++                        onStatus(context.getString(R.string.backup_process_error, error.localizedMessage ?: error.javaClass.simpleName))
+                     }
+                 }
+             }
+             .addOnFailureListener { error ->
+                 busy.set(false)
+-                onStatus("백업 실패: 클라우드 기록 조회 오류 - ${error.localizedMessage ?: error.toString()}")
++                onStatus(context.getString(R.string.backup_read_error, error.localizedMessage ?: error.toString()))
+             }
+     }
+ 
+@@ -229,10 +223,10 @@ object FirebaseBackupManager {
+     /**
+      * Read the last successful sync marker from the existing chunks subcollection.
+      */
+-    fun getLastSuccessfulBackup(callback: (String) -> Unit) {
++    fun getLastSuccessfulBackup(context: Context, callback: (String) -> Unit) {
+         val user = FirebaseAuth.getInstance().currentUser
+         if (user == null) {
+-            callback("아직 연결된 계정이 없습니다.")
++            callback(context.getString(R.string.backup_no_account))
+             return
+         }
+         FirebaseFirestore.getInstance()
+@@ -241,17 +235,17 @@ object FirebaseBackupManager {
+             .addOnSuccessListener { document ->
+                 val stamp = document.getTimestamp("updatedAt")
+                 if (stamp == null) {
+-                    callback("아직 완료된 클라우드 백업 기록이 없습니다.")
++                    callback(context.getString(R.string.backup_no_history))
+                 } else {
+                     val formatter = java.text.SimpleDateFormat(
+                         "yyyy.MM.dd HH:mm", java.util.Locale.getDefault()
+                     )
+                     formatter.timeZone = java.util.TimeZone.getDefault()
+-                    callback("마지막 정상 백업: " + formatter.format(stamp.toDate()))
++                    callback(context.getString(R.string.backup_last, formatter.format(stamp.toDate())))
+                 }
+             }
+             .addOnFailureListener {
+-                callback("마지막 백업 시각을 확인하지 못했습니다.")
++                callback(context.getString(R.string.backup_last_error))
+             }
+     }
+ 
+@@ -262,10 +256,10 @@ object FirebaseBackupManager {
+      * This is intentionally non-atomic: if Auth deletion fails after chunk deletion,
+      * the callback explicitly reports the partial-completion state for recovery.
+      */
+-    fun deleteAccountAndCloudData(onComplete: (Boolean, String?) -> Unit) {
++    fun deleteAccountAndCloudData(context: Context, onComplete: (Boolean, String?) -> Unit) {
+         val user = FirebaseAuth.getInstance().currentUser
+         if (user == null) {
+-            onComplete(false, "로그인된 계정을 찾을 수 없습니다.")
++            onComplete(false, context.getString(R.string.delete_not_signed_in))
+             return
+         }
+         val chunks = FirebaseFirestore.getInstance()
+@@ -283,28 +277,28 @@ object FirebaseBackupManager {
+                             user.delete()
+                                 .addOnSuccessListener { onComplete(true, null) }
+                                 .addOnFailureListener { error ->
+-                                    val detail = error.localizedMessage ?: "원인을 확인할 수 없습니다."
++                                    val detail = error.localizedMessage ?: context.getString(R.string.delete_unknown)
+                                     val message = if (error is com.google.firebase.auth.FirebaseAuthRecentLoginRequiredException) {
+                                         if (user.isAnonymous) {
+-                                            "클라우드 백업은 삭제됐지만 익명 계정 삭제에 최근 인증이 필요합니다. 익명 계정은 Google 재인증을 할 수 없으므로 ${supportEmailForDeletion()}로 계정 삭제를 요청해 주세요. 상세: $detail"
++                                            context.getString(R.string.delete_anonymous_recent, supportEmailForDeletion(), detail)
+                                         } else {
+-                                            "클라우드 백업은 삭제됐지만 계정 삭제에 최근 인증이 필요합니다. 다시 로그인한 뒤 삭제를 재시도해 주세요. 상세: $detail"
++                                            context.getString(R.string.delete_recent, detail)
+                                         }
+                                     } else {
+-                                        "클라우드 백업은 삭제됐지만 Firebase 계정 삭제가 실패했습니다. 네트워크 연결과 로그인 상태를 확인한 뒤 재시도하거나 ${supportEmailForDeletion()}로 삭제를 요청해 주세요. 상세: $detail"
++                                        context.getString(R.string.delete_auth_error, supportEmailForDeletion(), detail)
+                                     }
+                                     onComplete(false, message)
+                                 }
+                         }
+                         .addOnFailureListener { error ->
+-                            onComplete(false, "클라우드 백업 삭제가 완료되지 않아 계정은 삭제하지 않았습니다. 다시 시도해 주세요. 상세: ${error.localizedMessage ?: "알 수 없는 오류"}")
++                            onComplete(false, context.getString(R.string.delete_chunks_error, error.localizedMessage ?: context.getString(R.string.delete_unknown_error)))
+                         }
+                 } catch (error: Exception) {
+-                    onComplete(false, "클라우드 백업 삭제 처리 중 오류가 발생해 계정은 삭제하지 않았습니다. 상세: ${error.localizedMessage ?: "알 수 없는 오류"}")
++                    onComplete(false, context.getString(R.string.delete_process_error, error.localizedMessage ?: context.getString(R.string.delete_unknown_error)))
+                 }
+             }
+             .addOnFailureListener { error ->
+-                onComplete(false, "클라우드 백업을 확인하지 못해 계정은 삭제하지 않았습니다. 네트워크 연결 후 다시 시도해 주세요. 상세: ${error.localizedMessage ?: "알 수 없는 오류"}")
++                onComplete(false, context.getString(R.string.delete_query_error, error.localizedMessage ?: context.getString(R.string.delete_unknown_error)))
+             }
+     }
+ 
+diff --git a/app/src/main/java/com/earthunlock/app/FirstRunSetupPanel.kt b/app/src/main/java/com/earthunlock/app/FirstRunSetupPanel.kt
+index 26e7c07..c4fbfca 100644
+--- a/app/src/main/java/com/earthunlock/app/FirstRunSetupPanel.kt
++++ b/app/src/main/java/com/earthunlock/app/FirstRunSetupPanel.kt
+@@ -155,7 +155,7 @@ internal class FirstRunSetupPanel(
+         render(google, connected)
+         render(backup, connected && backingUp, connected, if (connected) R.string.setup_pending else R.string.setup_google_first)
+         render(location, precise)
+-        render(resume, autoReady, true, if (autoEnabled) R.string.setup_permissions_needed else R.string.setup_pending)
++        render(resume, autoReady, true, if (autoEnabled) R.string.setup_permissions_needed else R.string.resume_recommended)
+         val completed = listOf(connected, connected && backingUp, precise, autoReady).count { it }
+         progress.text = context.getString(R.string.setup_progress, completed)
+     }
+diff --git a/app/src/main/java/com/earthunlock/app/MainActivity.kt b/app/src/main/java/com/earthunlock/app/MainActivity.kt
+index 9c6ede8..fd0b68c 100644
+--- a/app/src/main/java/com/earthunlock/app/MainActivity.kt
++++ b/app/src/main/java/com/earthunlock/app/MainActivity.kt
+@@ -235,7 +235,7 @@ class MainActivity : Activity() {
+             minimumHeight = dp(48)
+             setPadding(0, 0, 0, 0)
+             setTextColor(Color.rgb(10, 31, 58))
+-            contentDescription = "지도 방향을 북쪽으로 초기화"
++            contentDescription = getString(R.string.compass_north)
+             background = android.graphics.drawable.GradientDrawable().apply {
+                 shape = android.graphics.drawable.GradientDrawable.OVAL
+                 setColor(Color.WHITE)
+@@ -291,7 +291,7 @@ class MainActivity : Activity() {
+                 setColor(Color.argb(185, 7, 23, 45))
+                 cornerRadius = 12f
+             }
+-            contentDescription = "OpenStreetMap 저작자 표시 및 라이선스 안내 열기"
++            contentDescription = getString(R.string.osm_attribution_desc)
+             setOnClickListener {
+                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.openstreetmap.org/copyright")))
+             }
+@@ -383,91 +383,10 @@ class MainActivity : Activity() {
+         }
+         accountToolsColumn.addView(timelineButton, LinearLayout.LayoutParams(-1, dp(48)))
+         val accountBackupButton = Button(this).apply {
+-            text = "☁ 백업 · 계정"
+-            isAllCaps = false
+-            minWidth = 0
+-            setPadding(dp(8), 0, dp(8), 0)
++            text = getString(R.string.account_short)
+             styleActionButton(this, primary = false, compact = true)
+-            contentDescription = "클라우드 백업 및 Google 계정 관리"
+-            setOnClickListener {
+-                AlertDialog.Builder(this@MainActivity)
+-                    .setTitle("백업 및 계정 관리")
+-                    .setItems(arrayOf("클라우드 백업 설정 / 지금 백업", "Google 계정 연결 / 기기 변경 복원", "계정 및 백업 상태 확인", "계정 및 클라우드 데이터 삭제")) { menuDialog, which ->
+-                        menuDialog.dismiss()
+-                        // Wait until the parent AlertDialog has completed dismissal before
+-                        // presenting another window; avoids the child dialog being swallowed.
+-                        panel.postDelayed({
+-                        if (which == 0) {
+-                            if (FirebaseBackupManager.isEnabled(this@MainActivity)) {
+-                                AlertDialog.Builder(this@MainActivity)
+-                                    .setTitle("클라우드 백업")
+-                                    .setMessage("해금된 지도 셀만 Firebase에 백업합니다. GPS 좌표와 시간순 이동 경로는 전송하지 않습니다.")
+-                                    .setNegativeButton("백업 끄기") { _, _ ->
+-                                        FirebaseBackupManager.setEnabled(this@MainActivity, false)
+-                                        text = "☁ 백업 · 계정"
+-                                    }
+-                                    .setPositiveButton("지금 백업") { _, _ ->
+-                                        FirebaseBackupManager.requestSyncIfEnabled(this@MainActivity, store, true) { message ->
+-                                            runOnUiThread {
+-                                                Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+-                                            }
+-                                        }
+-                                    }
+-                                    .setNeutralButton("닫기", null)
+-                                    .show()
+-                            } else {
+-                                AlertDialog.Builder(this@MainActivity)
+-                                    .setTitle("탐험 기록 클라우드 백업")
+-                                    .setMessage("동의하면 해금된 지도 셀 식별자만 Firebase에 백업됩니다. GPS 좌표, 이동 경로, 위치 기록과 시간 정보는 업로드하지 않습니다. 앱 데이터 삭제나 기기 변경 전에 Google 계정 복구 기능을 연결해야 합니다.")
+-                                    .setNegativeButton("나중에", null)
+-                                    .setPositiveButton("동의하고 켜기") { _, _ ->
+-                                        FirebaseBackupManager.setEnabled(this@MainActivity, true)
+-                                        text = "☁ 백업 · 계정"
+-                                        FirebaseBackupManager.requestSyncIfEnabled(this@MainActivity, store, true) { message ->
+-                                            runOnUiThread {
+-                                                Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+-                                            }
+-                                        }
+-                                    }
+-                                    .show()
+-                            }
+-                        } else if (which == 1) {
+-                            AlertDialog.Builder(this@MainActivity)
+-                                .setTitle("Google 계정으로 기록 보호")
+-                                .setMessage("현재 휴대폰에서는 익명 계정을 Google 계정에 연결해 기기 변경에 대비할 수 있습니다. 새 휴대폰에서는 기존 Google 계정으로 로그인해 클라우드 기록을 복원할 수 있습니다.")
+-                                .setPositiveButton("현재 기록을 Google에 연결") { _, _ ->
+-                                    startGoogleRecoveryFlow(restoreExisting = false)
+-                                }
+-                                .setNeutralButton("기존 Google 계정으로 복원") { _, _ ->
+-                                    startGoogleRecoveryFlow(restoreExisting = true)
+-                                }
+-                                .setNegativeButton("취소", null)
+-                                .show()
+-                        } else if (which == 2) {
+-                            val user = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser
+-                            val accountText = when {
+-                                user == null -> "Google 계정: 연결되지 않음"
+-                                user.providerData.any { it.providerId == "google.com" } -> "Google 계정: " + (user.email ?: "연결됨")
+-                                else -> "Google 계정: 기기 익명 계정"
+-                            }
+-                            val backupText = if (FirebaseBackupManager.isEnabled(this@MainActivity)) "클라우드 백업: 사용 중" else "클라우드 백업: 꺼짐"
+-                            FirebaseBackupManager.getLastSuccessfulBackup { last ->
+-                                runOnUiThread {
+-                                    AlertDialog.Builder(this@MainActivity)
+-                                        .setTitle("계정 및 백업 상태")
+-                                        .setMessage(accountText + "\n" + backupText + "\n" + last + "\n\n백업 대상: 해금된 지도 셀 식별자\n백업 제외: 원본 GPS 좌표 및 시간순 이동 경로")
+-                                        .setPositiveButton("확인", null)
+-                                        .show()
+-                                }
+-                            }
+-                        }
+-                        else if (which == 3) {
+-                            confirmAccountDeletion()
+-                        }
+-                        }, 120L)
+-                    }
+-                    .show()
+-            }
++            contentDescription = getString(R.string.menu_account)
++            setOnClickListener { showAccountAndBackup() }
+         }
+         accountToolsColumn.addView(accountBackupButton, LinearLayout.LayoutParams(-1, dp(48)).apply {
+             topMargin = dp(4)
+@@ -495,88 +414,6 @@ class MainActivity : Activity() {
+         }
+         panel.addView(recordActionButton, LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(12) })
+ 
+-        // MY_EARTH_CLOUD_BACKUP_BUTTON: cloud backup is opt-in and never starts silently.
+-        val cloudBackupButton = Button(this).apply {
+-            text = if (FirebaseBackupManager.isEnabled(this@MainActivity)) "☁  클라우드 백업 사용 중" else "☁  클라우드 백업 설정"
+-            isAllCaps = false
+-            setOnClickListener {
+-                if (FirebaseBackupManager.isEnabled(this@MainActivity)) {
+-                    AlertDialog.Builder(this@MainActivity)
+-                        .setTitle("클라우드 백업")
+-                        .setMessage("해금된 지도 셀만 Firebase에 백업합니다. GPS 좌표와 시간순 이동 경로는 전송하지 않습니다.")
+-                        .setNegativeButton("백업 끄기") { _, _ ->
+-                            FirebaseBackupManager.setEnabled(this@MainActivity, false)
+-                            text = "☁  클라우드 백업 설정"
+-                        }
+-                        .setNeutralButton("클라우드 백업 데이터 삭제") { _, _ ->
+-                            AlertDialog.Builder(this@MainActivity)
+-                                .setTitle("클라우드 백업 삭제")
+-                                .setMessage("서버에 저장된 해금 지도 셀 백업을 삭제합니다. 휴대폰 내부의 GPS 기록과 지도 데이터는 삭제되지 않습니다.")
+-                                .setNegativeButton("취소", null)
+-                                .setPositiveButton("삭제") { _, _ ->
+-                                    FirebaseBackupManager.setEnabled(this@MainActivity, false)
+-                                    FirebaseBackupManager.deleteCloudBackup { success ->
+-                                        Toast.makeText(this@MainActivity, if (success) "클라우드 백업 데이터를 삭제했습니다." else "삭제하지 못했습니다. 네트워크 연결 후 다시 시도하세요.", Toast.LENGTH_LONG).show()
+-                                        text = "☁  클라우드 백업 설정"
+-                                    }
+-                                }
+-                                .show()
+-                        }
+-                        .setPositiveButton("지금 백업") { _, _ ->
+-                            FirebaseBackupManager.requestSyncIfEnabled(this@MainActivity, store, true) { message ->
+-                                runOnUiThread {
+-                                    Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+-                                }
+-                            }
+-                        }
+-                        .show()
+-                } else {
+-                    AlertDialog.Builder(this@MainActivity)
+-                        .setTitle("탐험 기록 클라우드 백업")
+-                        .setMessage("동의하면 해금된 지도 셀 식별자만 Firebase에 백업됩니다. GPS 좌표, 이동 경로, 위치 기록과 시간 정보는 업로드하지 않습니다. 백업은 Google 계정 연결 전까지 현재 앱 설치의 익명 계정에 연결됩니다. 앱 데이터 삭제나 기기 변경 전에 Google 계정 복구 기능을 연결해야 합니다.")
+-                        .setNegativeButton("나중에", null)
+-                        .setNeutralButton("클라우드 백업 데이터 삭제") { _, _ ->
+-                            AlertDialog.Builder(this@MainActivity)
+-                                .setTitle("클라우드 백업 삭제")
+-                                .setMessage("서버에 저장된 해금 지도 셀 백업을 삭제합니다. 휴대폰 내부의 GPS 기록과 지도 데이터는 삭제되지 않습니다.")
+-                                .setNegativeButton("취소", null)
+-                                .setPositiveButton("삭제") { _, _ ->
+-                                    FirebaseBackupManager.deleteCloudBackup { success ->
+-                                        Toast.makeText(this@MainActivity, if (success) "클라우드 백업 데이터를 삭제했습니다." else "삭제하지 못했습니다. 네트워크 연결 후 다시 시도하세요.", Toast.LENGTH_LONG).show()
+-                                    }
+-                                }
+-                                .show()
+-                        }
+-                        .setPositiveButton("동의하고 켜기") { _, _ ->
+-                            FirebaseBackupManager.setEnabled(this@MainActivity, true)
+-                            text = "☁  클라우드 백업 사용 중"
+-                            FirebaseBackupManager.requestSyncIfEnabled(this@MainActivity, store, true)
+-                        }
+-                        .show()
+-                }
+-            }
+-        }
+-
+-        // MY_EARTH_GOOGLE_RECOVERY_BUTTON: link this device or restore an existing Google-linked UID.
+-        val googleRecoveryButton = Button(this).apply {
+-            text = "Google 계정 연결 / 기기 변경 복원"
+-            isAllCaps = false
+-            setOnClickListener {
+-                AlertDialog.Builder(this@MainActivity)
+-                    .setTitle("Google 계정으로 기록 보호")
+-                    .setMessage("현재 휴대폰에서는 익명 계정을 Google 계정에 연결해 기기 변경에 대비할 수 있습니다. 새 휴대폰에서는 기존 Google 계정으로 로그인해 클라우드 기록을 현재 기록과 병합할 수 있습니다.")
+-                    .setPositiveButton("현재 기록을 Google에 연결") { _, _ ->
+-                        startGoogleRecoveryFlow(restoreExisting = false)
+-                    }
+-                    .setNeutralButton("기존 Google 계정으로 복원") { _, _ ->
+-                        startGoogleRecoveryFlow(restoreExisting = true)
+-                    }
+-                    .setNegativeButton("취소", null)
+-                    .show()
+-            }
+-        }
+-
+-
+         root.addView(panel, FrameLayout.LayoutParams(
+             if (sidePanel) dp(panelWidth) else -1,
+             -2,
+@@ -668,7 +505,7 @@ class MainActivity : Activity() {
+                     Toast.makeText(this, R.string.setup_location_first, Toast.LENGTH_SHORT).show()
+                     requestSetupLocation()
+                 } else {
+-                    showRecordingResumeSettings()
++                    showRecordingResumeSettings(recommended = true)
+                 }
+             },
+             onFinish = {
+@@ -771,9 +608,10 @@ class MainActivity : Activity() {
+         val options = arrayOf(
+             getString(R.string.language_system),
+             getString(R.string.language_korean),
+-            getString(R.string.language_english)
++            getString(R.string.language_english),
++            getString(R.string.language_japanese)
+         )
+-        val values = arrayOf(AppLocale.SYSTEM, AppLocale.KOREAN, AppLocale.ENGLISH)
++        val values = arrayOf(AppLocale.SYSTEM, AppLocale.KOREAN, AppLocale.ENGLISH, AppLocale.JAPANESE)
+         val prefs = getSharedPreferences("app_settings", MODE_PRIVATE)
+         val current = prefs.getString("app_language", AppLocale.SYSTEM) ?: AppLocale.SYSTEM
+         val selected = values.indexOf(current).coerceAtLeast(0)
+@@ -804,23 +642,128 @@ class MainActivity : Activity() {
+ 
+     private fun showDashboardMenu(anchor: android.view.View) {
+         android.widget.PopupMenu(this, anchor).apply {
+-            menu.add(0, 1, 0, R.string.nickname_change_title)
+-            menu.add(0, 2, 1, R.string.location_permission_settings)
+-            menu.add(0, 4, 2, R.string.resume_title)
+-            menu.add(0, 3, 3, R.string.privacy_policy)
++            menu.add(0, 1, 0, R.string.menu_profile)
++            menu.add(0, 2, 1, R.string.menu_account)
++            menu.add(0, 3, 2, R.string.menu_location)
++            menu.add(0, 4, 3, R.string.language)
++            menu.add(0, 5, 4, R.string.privacy_policy)
++            val version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
++            menu.add(0, 6, 5, getString(R.string.menu_version, version))
+             setOnMenuItemClickListener { item ->
+                 when (item.itemId) {
+-                    1 -> { showNicknameDialog(required = false); true }
+-                    2 -> { openAppSettings(); true }
+-                    3 -> { startActivity(Intent(this@MainActivity, PrivacyPolicyActivity::class.java)); true }
+-                    4 -> { showRecordingResumeSettings(); true }
+-                    else -> false
++                    1 -> showNicknameDialog(required = false)
++                    2 -> showAccountAndBackup()
++                    3 -> showLocationSettings()
++                    4 -> showLanguageDialog(firstLaunch = false)
++                    5 -> startActivity(Intent(this@MainActivity, PrivacyPolicyActivity::class.java))
++                    6 -> AlertDialog.Builder(this@MainActivity)
++                        .setTitle(R.string.app_name)
++                        .setMessage(getString(R.string.menu_version, version))
++                        .setPositiveButton(R.string.close, null).show()
++                    else -> return@setOnMenuItemClickListener false
+                 }
++                true
+             }
+             show()
+         }
+     }
+ 
++    private fun showLocationSettings() {
++        showActionList(R.string.menu_location, listOf(
++            getString(R.string.location_permission_settings) to { openAppSettings() },
++            getString(R.string.resume_title) + " · " + getString(
++                when {
++                    !RecordingResume.enabled(this) -> R.string.setting_off
++                    !RecordingResume.fineLocation(this) || !RecordingResume.backgroundLocation(this) ||
++                        !RecordingResume.notificationsVisible(this) || !RecordingResume.locationEnabled(this) -> R.string.setup_permissions_needed
++                    else -> R.string.setting_on
++                }
++            ) to { showRecordingResumeSettings() }
++        ))
++    }
++
++    // Use labels and actions together instead of fragile dialog indices.
++    private fun showActionList(title: Int, options: List<Pair<String, () -> Unit>>) {
++        AlertDialog.Builder(this).setTitle(title)
++            .setItems(options.map { it.first }.toTypedArray()) { dialog, which ->
++                dialog.dismiss()
++                dashboardHandler.postDelayed({
++                    if (!isFinishing && !isDestroyed) options[which].second()
++                }, 120L)
++            }
++            .setNegativeButton(R.string.close, null).show()
++    }
++
++    private fun showAccountAndBackup() {
++        val connected = googleConnected()
++        val enabled = FirebaseBackupManager.isEnabled(this)
++        val options = mutableListOf<Pair<String, () -> Unit>>()
++        options.add(getString(if (connected) R.string.account_connected else R.string.account_connect) to {
++            if (connected) showAccountStatus() else startGoogleRecoveryFlow(restoreExisting = false)
++        })
++        options.add(getString(if (enabled) R.string.backup_enabled else R.string.backup_disabled) to { showAccountStatus() })
++        if (enabled) {
++            options.add(getString(R.string.backup_now) to { syncBackupNow() })
++            options.add(getString(R.string.backup_off) to {
++                AlertDialog.Builder(this).setTitle(R.string.backup_off)
++                    .setMessage(R.string.backup_off_note)
++                    .setNegativeButton(R.string.cancel, null)
++                    .setPositiveButton(R.string.backup_off) { _, _ ->
++                        FirebaseBackupManager.setEnabled(this, false)
++                        showAccountAndBackup()
++                    }.show()
++            })
++        } else {
++            options.add(getString(R.string.setup_backup_accept) to {
++                if (googleConnected()) confirmCloudBackupOptIn()
++                else AlertDialog.Builder(this).setTitle(R.string.account_connect)
++                    .setMessage(R.string.backup_connect_first)
++                    .setNegativeButton(R.string.cancel, null)
++                    .setPositiveButton(R.string.account_connect) { _, _ -> startGoogleRecoveryFlow(false) }.show()
++            })
++        }
++        options.add(getString(R.string.account_restore) to {
++            AlertDialog.Builder(this).setTitle(R.string.account_restore)
++                .setMessage(R.string.account_restore_note)
++                .setNegativeButton(R.string.cancel, null)
++                .setPositiveButton(R.string.account_restore) { _, _ -> startGoogleRecoveryFlow(true) }.show()
++        })
++        options.add(getString(R.string.account_management) to { showAccountManagement() })
++        showActionList(R.string.menu_account, options)
++    }
++
++    private fun syncBackupNow() {
++        FirebaseBackupManager.requestSyncIfEnabled(this, store, true) { message ->
++            runOnUiThread { if (!isFinishing && !isDestroyed) Toast.makeText(this, message, Toast.LENGTH_LONG).show() }
++        }
++    }
++
++    private fun showAccountStatus() {
++        val user = FirebaseAuth.getInstance().currentUser
++        val account = when {
++            googleConnected() -> getString(R.string.account_email, user?.email ?: getString(R.string.account_connected))
++            user != null -> getString(R.string.account_anonymous)
++            else -> getString(R.string.account_unconnected)
++        }
++        val backup = getString(if (FirebaseBackupManager.isEnabled(this)) R.string.backup_enabled else R.string.backup_disabled)
++        val dialog = AlertDialog.Builder(this).setTitle(R.string.account_status)
++            .setMessage(listOf(account, backup, getString(R.string.backup_checking), getString(R.string.backup_scope)).joinToString("\n\n"))
++            .setPositiveButton(R.string.close, null).show()
++        FirebaseBackupManager.getLastSuccessfulBackup(this) { last ->
++            runOnUiThread {
++                if (!isFinishing && !isDestroyed && dialog.isShowing)
++                    dialog.setMessage(listOf(account, backup, last, getString(R.string.backup_scope)).joinToString("\n\n"))
++            }
++        }
++    }
++
++    private fun showAccountManagement() {
++        showActionList(R.string.account_management, listOf(
++            getString(R.string.account_status) to { showAccountStatus() },
++            getString(R.string.account_delete) to { confirmAccountDeletion() }
++        ))
++    }
++
+     private fun styleActionButton(
+         button: Button,
+         primary: Boolean,
+@@ -891,59 +834,59 @@ class MainActivity : Activity() {
+                     packageName, PackageManager.GET_SIGNING_CERTIFICATES
+                 ).signingInfo
+                 val current = info?.apkContentsSigners?.map { fingerprint(it.toByteArray()) }
+-                    ?.joinToString("\n") ?: "확인 불가"
++                    ?.joinToString("\n") ?: getString(R.string.diag_unknown)
+                 val history = if (info != null && !info.hasMultipleSigners()) {
+                     info.signingCertificateHistory?.map { fingerprint(it.toByteArray()) }
+-                        ?.joinToString("\n") ?: "없음"
+-                } else "해당 없음"
+-                "현재 앱 서명 SHA-1:\n$current\n서명 이력 SHA-1:\n$history"
++                        ?.joinToString("\n") ?: getString(R.string.diag_none)
++                } else getString(R.string.diag_na)
++                getString(R.string.diag_signing_history, current,history)
+             } else {
+                 val current = packageManager.getPackageInfo(
+                     packageName, PackageManager.GET_SIGNATURES
+                 ).signatures?.map { fingerprint(it.toByteArray()) }?.joinToString("\n")
+-                    ?: "확인 불가"
+-                "현재 앱 서명 SHA-1:\n$current"
++                    ?: getString(R.string.diag_unknown)
++                getString(R.string.diag_signing, current)
+             }
+         } catch (_: Exception) {
+-            "앱 서명 확인 불가"
++            getString(R.string.diag_sign_fail)
+         }
+         val resourceId = resources.getIdentifier("default_web_client_id", "string", packageName)
+-        val webClient = if (resourceId != 0) getString(resourceId) else "없음"
++        val webClient = if (resourceId != 0) getString(resourceId) else getString(R.string.diag_none)
+         val project = runCatching {
+             com.google.firebase.FirebaseApp.getInstance().options.projectId
+-        }.getOrNull() ?: "확인 불가"
++        }.getOrNull() ?: getString(R.string.diag_unknown)
+         val installer = runCatching {
+             packageManager.getInstallerPackageName(packageName)
+-        }.getOrNull() ?: "확인 불가"
++        }.getOrNull() ?: getString(R.string.diag_unknown)
+         val version = runCatching {
+             packageManager.getPackageInfo(packageName, 0).versionName
+-        }.getOrNull() ?: "확인 불가"
++        }.getOrNull() ?: getString(R.string.diag_unknown)
+         return listOf(
+-            detail, "앱 버전: $version", "Android API: ${Build.VERSION.SDK_INT}",
+-            "패키지: $packageName", "설치 출처: $installer", signing,
+-            "Firebase 프로젝트: $project", "Web OAuth ID:\n$webClient"
++            detail, getString(R.string.diag_version, version), "Android API: ${Build.VERSION.SDK_INT}",
++            getString(R.string.diag_package, packageName), getString(R.string.diag_installer, installer), signing,
++            getString(R.string.diag_project, project), "Web OAuth ID:\n$webClient"
+         ).joinToString("\n\n")
+     }
+ 
+     private fun showGoogleSignInDiagnostics(detail: String) {
+         val report = googleSignInDiagnostics(detail)
+         AlertDialog.Builder(this)
+-            .setTitle("Google 로그인 실패")
+-            .setMessage("Google 계정 연결을 완료하지 못했습니다.\n다시 시도해 주세요. 문제가 지속되면 진단 정보를 복사하여 문의해 주세요. 기존 탐험 기록은 변경되지 않습니다. (오류 코드 10)")
+-            .setNeutralButton("진단 정보 복사") { _, _ ->
++            .setTitle(getString(R.string.login_failure))
++            .setMessage(getString(R.string.login_diagnostics_body))
++            .setNeutralButton(getString(R.string.login_copy)) { _, _ ->
+                 val clipboard = getSystemService(Context.CLIPBOARD_SERVICE)
+                     as android.content.ClipboardManager
+-                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("MY EARTH 로그인 진단", report))
+-                Toast.makeText(this, "진단 정보를 복사했습니다.", Toast.LENGTH_SHORT).show()
++                clipboard.setPrimaryClip(android.content.ClipData.newPlainText(getString(R.string.login_clip), report))
++                Toast.makeText(this, getString(R.string.login_copied), Toast.LENGTH_SHORT).show()
+             }
+-            .setPositiveButton("닫기", null)
++            .setPositiveButton(R.string.close, null)
+             .show()
+     }
+ 
+     private fun startGoogleRecoveryFlow(restoreExisting: Boolean) {
+         val webClientId = resources.getIdentifier("default_web_client_id", "string", packageName)
+         if (webClientId == 0) {
+-            Toast.makeText(this, "Firebase 설정에 Google 로그인 정보가 없습니다. Google 로그인 사용 설정 후 google-services.json을 갱신해야 합니다.", Toast.LENGTH_LONG).show()
++            Toast.makeText(this, getString(R.string.login_config), Toast.LENGTH_LONG).show()
+             return
+         }
+         val options = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+@@ -965,9 +908,9 @@ class MainActivity : Activity() {
+                         .getResult(ApiException::class.java)
+                     "resultCode=$resultCode, accountResult=present"
+                 } catch (error: ApiException) {
+-                    "resultCode=$resultCode, statusCode=${error.statusCode}, message=${error.message ?: "없음"}"
++                    "resultCode=$resultCode, statusCode=${error.statusCode}, message=${error.message ?: getString(R.string.diag_none)}"
+                 } catch (error: Exception) {
+-                    "resultCode=$resultCode, error=${error.javaClass.simpleName}: ${error.message ?: "없음"}"
++                    "resultCode=$resultCode, error=${error.javaClass.simpleName}: ${error.message ?: getString(R.string.diag_none)}"
+                 }
+             } else {
+                 "resultCode=$resultCode, data=null"
+@@ -975,7 +918,7 @@ class MainActivity : Activity() {
+             if (detail.contains("statusCode=10,")) {
+                 showGoogleSignInDiagnostics("statusCode=10, DEVELOPER_ERROR")
+             } else {
+-                Toast.makeText(this, "Google 로그인 실패: $detail", Toast.LENGTH_LONG).show()
++                Toast.makeText(this, getString(R.string.login_detail, detail), Toast.LENGTH_LONG).show()
+             }
+             return
+         }
+@@ -984,7 +927,7 @@ class MainActivity : Activity() {
+                 .getResult(ApiException::class.java)
+             val token = account.idToken
+             if (token.isNullOrBlank()) {
+-                Toast.makeText(this, "Google 인증 토큰을 받지 못했습니다. Firebase Google 로그인 설정을 확인하세요.", Toast.LENGTH_LONG).show()
++                Toast.makeText(this, getString(R.string.login_token), Toast.LENGTH_LONG).show()
+                 return
+             }
+             val credential = GoogleAuthProvider.getCredential(token, null)
+@@ -993,13 +936,13 @@ class MainActivity : Activity() {
+             if (requestCode == 9206) {
+                 val current = auth.currentUser
+                 if (current == null) {
+-                    Toast.makeText(this, "로그인 세션이 만료되었습니다. 다시 로그인해 주세요.", Toast.LENGTH_LONG).show()
++                    Toast.makeText(this, getString(R.string.login_expired), Toast.LENGTH_LONG).show()
+                     return
+                 }
+                 current.reauthenticate(credential)
+                     .addOnSuccessListener { performAccountDeletion() }
+                     .addOnFailureListener { error ->
+-                        Toast.makeText(this, "계정 재인증 실패: ${error.localizedMessage}", Toast.LENGTH_LONG).show()
++                        Toast.makeText(this, getString(R.string.login_reauth, error.localizedMessage.orEmpty()), Toast.LENGTH_LONG).show()
+                     }
+                 return
+             }
+@@ -1011,45 +954,45 @@ class MainActivity : Activity() {
+                 auth.signOut()
+                 auth.signInWithCredential(credential)
+                     .addOnSuccessListener {
+-                        Toast.makeText(this, "Google 계정 로그인 완료. 백업 동의 여부를 선택해 주세요.", Toast.LENGTH_LONG).show()
++                        Toast.makeText(this, getString(R.string.login_done), Toast.LENGTH_LONG).show()
+                         confirmCloudBackupOptIn()
+                     }
+                     .addOnFailureListener { error ->
+-                        Toast.makeText(this, "기록 복원 로그인 실패: \${error.localizedMessage}", Toast.LENGTH_LONG).show()
++                        Toast.makeText(this, getString(R.string.login_restore_failure, error.localizedMessage.orEmpty()), Toast.LENGTH_LONG).show()
+                     }
+             } else {
+                 val current = auth.currentUser
+                 if (current?.providerData?.any { it.providerId == "google.com" } == true) {
+-                    Toast.makeText(this, "이미 Google 계정이 연결되어 있습니다.", Toast.LENGTH_SHORT).show()
++                    Toast.makeText(this, getString(R.string.login_already), Toast.LENGTH_SHORT).show()
+                     confirmCloudBackupOptIn()
+                 } else if (current != null) {
+                     current.linkWithCredential(credential)
+                         .addOnSuccessListener {
+-                            Toast.makeText(this, "현재 탐험 기록을 Google 계정에 연결했습니다.", Toast.LENGTH_LONG).show()
++                            Toast.makeText(this, getString(R.string.login_linked), Toast.LENGTH_LONG).show()
+                             confirmCloudBackupOptIn()
+                         }
+                         .addOnFailureListener { error ->
+-                            Toast.makeText(this, "계정 연결 실패: \${error.localizedMessage}. 이미 사용 중인 Google 계정이라면 '기존 Google 계정으로 복원'을 선택하세요.", Toast.LENGTH_LONG).show()
++                            Toast.makeText(this, getString(R.string.login_link_failure_restore, error.localizedMessage.orEmpty()), Toast.LENGTH_LONG).show()
+                         }
+                 } else {
+                     auth.signInAnonymously()
+                         .addOnSuccessListener { result ->
+                             val anonymousUser = result.user
+                             if (anonymousUser == null) {
+-                                Toast.makeText(this, "익명 계정을 준비하지 못했습니다.", Toast.LENGTH_LONG).show()
++                                Toast.makeText(this, getString(R.string.login_anon_failure), Toast.LENGTH_LONG).show()
+                             } else {
+                                 anonymousUser.linkWithCredential(credential)
+                                     .addOnSuccessListener {
+-                                        Toast.makeText(this, "현재 탐험 기록을 Google 계정에 연결했습니다.", Toast.LENGTH_LONG).show()
++                                        Toast.makeText(this, getString(R.string.login_linked), Toast.LENGTH_LONG).show()
+                                         confirmCloudBackupOptIn()
+                                     }
+                                     .addOnFailureListener { error ->
+-                                        Toast.makeText(this, "계정 연결 실패: \${error.localizedMessage}", Toast.LENGTH_LONG).show()
++                                        Toast.makeText(this, getString(R.string.login_link_failure, error.localizedMessage.orEmpty()), Toast.LENGTH_LONG).show()
+                                     }
+                             }
+                         }
+                         .addOnFailureListener { error ->
+-                            Toast.makeText(this, "익명 계정 생성 실패: \${error.localizedMessage}", Toast.LENGTH_LONG).show()
++                            Toast.makeText(this, getString(R.string.login_anon_create, error.localizedMessage.orEmpty()), Toast.LENGTH_LONG).show()
+                         }
+                 }
+             }
+@@ -1057,10 +1000,10 @@ class MainActivity : Activity() {
+             if (error.statusCode == 10) {
+                 showGoogleSignInDiagnostics("statusCode=10, DEVELOPER_ERROR")
+             } else {
+-                Toast.makeText(this, "Google 로그인 오류: ${error.statusCode}", Toast.LENGTH_LONG).show()
++                Toast.makeText(this, getString(R.string.login_code, error.statusCode), Toast.LENGTH_LONG).show()
+             }
+         } catch (error: Exception) {
+-            Toast.makeText(this, "로그인 처리 오류: \${error.localizedMessage}", Toast.LENGTH_LONG).show()
++            Toast.makeText(this, getString(R.string.login_process, error.localizedMessage.orEmpty()), Toast.LENGTH_LONG).show()
+         }
+     }
+ 
+@@ -1068,23 +1011,19 @@ class MainActivity : Activity() {
+     private fun confirmAccountDeletion() {
+         val user = FirebaseAuth.getInstance().currentUser
+         if (user == null) {
+-            Toast.makeText(this, "삭제할 MY EARTH 계정이 없습니다.", Toast.LENGTH_SHORT).show()
++            Toast.makeText(this, getString(R.string.delete_no_account), Toast.LENGTH_SHORT).show()
+             return
+         }
+         AlertDialog.Builder(this)
+-            .setTitle("계정과 클라우드 데이터를 삭제할까요?")
+-            .setMessage(
+-                "Firebase 로그인 계정과 이 계정에 저장된 모든 MY EARTH 클라우드 백업을 영구 삭제합니다. " +
+-                    "삭제한 계정과 클라우드 백업은 복구할 수 없습니다. " +
+-                    "휴대폰 내부의 GPS 이동 기록과 지도 데이터는 삭제하지 않고 그대로 둡니다."
+-            )
+-            .setNegativeButton("취소", null)
+-            .setPositiveButton("영구 삭제") { _, _ ->
++            .setTitle(R.string.delete_title)
++            .setMessage(R.string.delete_warning)
++            .setNegativeButton(R.string.cancel, null)
++            .setPositiveButton(R.string.delete_permanent) { _, _ ->
+                 val requiresGoogleReauth = user.providerData.any { it.providerId == "google.com" }
+                 if (requiresGoogleReauth) {
+                     val webClientId = resources.getIdentifier("default_web_client_id", "string", packageName)
+                     if (webClientId == 0) {
+-                        Toast.makeText(this, "Google 재인증 설정을 확인할 수 없습니다. 문의 이메일로 삭제를 요청해 주세요.", Toast.LENGTH_LONG).show()
++                        Toast.makeText(this, getString(R.string.delete_reauth_config), Toast.LENGTH_LONG).show()
+                         return@setPositiveButton
+                     }
+                     val options = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+@@ -1103,14 +1042,14 @@ class MainActivity : Activity() {
+     }
+ 
+     private fun performAccountDeletion() {
+-        FirebaseBackupManager.deleteAccountAndCloudData { success, message ->
++        FirebaseBackupManager.deleteAccountAndCloudData(this) { success, message ->
+             runOnUiThread {
+                 if (success) {
+                     FirebaseBackupManager.setEnabled(this@MainActivity, false)
+                     FirebaseAuth.getInstance().signOut()
+                     Toast.makeText(
+                         this@MainActivity,
+-                        "Firebase 계정과 클라우드 백업을 삭제했습니다. 기기 내부 GPS 기록은 유지됩니다.",
++                        getString(R.string.delete_done),
+                         Toast.LENGTH_LONG
+                     ).show()
+                 } else {
+@@ -1119,7 +1058,7 @@ class MainActivity : Activity() {
+                     FirebaseBackupManager.setEnabled(this@MainActivity, false)
+                     Toast.makeText(
+                         this@MainActivity,
+-                        "계정 삭제를 완료하지 못했습니다. 클라우드 자동 백업은 중지했습니다: ${message ?: "문의 이메일로 삭제를 요청해 주세요."}",
++                        getString(R.string.delete_failed, message ?: getString(R.string.delete_contact)),
+                         Toast.LENGTH_LONG
+                     ).show()
+                 }
+@@ -1138,23 +1077,10 @@ class MainActivity : Activity() {
+ 
+     private fun showLocationDisclosureAndStart() {
+         AlertDialog.Builder(this)
+-            .setTitle("위치 정보 수집 및 이용 안내")
+-            .setMessage(
+-                "MY EARTH는 사용자가 자동 탐험을 직접 시작한 경우에만 위치 데이터를 처리합니다. " +
+-                    "이동 경로 주변 지도 해금 기능을 제공하기 위해 위치 데이터를 수집합니다.\n\n" +
+-                    "자동 탐험을 시작하면 GPS 위도·경도, 위치 정확도, 측정 시각을 처리하여 " +
+-                    "현재 위치를 표시하고 지나간 주변의 지도 영역을 해금합니다. " +
+-                    "탐험은 사용자가 직접 시작하며, 다른 앱을 사용하거나 화면이 꺼진 뒤에도 " +
+-                    "사용자가 탐험을 중지할 때까지 Android 포그라운드 서비스로 위치 기록이 계속됩니다. " +
+-                    "상태 알림이 표시됩니다.\n\n" +
+-                    "원본 GPS 좌표와 시간순 이동 경로는 이 기기 안에 저장됩니다. " +
+-                    "별도로 클라우드 백업에 동의한 경우에만 해금된 5m 지도 셀 식별자를 Firebase에 저장하며, " +
+-                    "원본 GPS 좌표와 이동 경로는 클라우드에 전송하지 않습니다. " +
+-                    "지도 표시를 위해 지도 타일 제공자에 지도 영역 요청이 전송될 수 있습니다.\n\n" +
+-                    "동의하지 않으면 위치 권한을 요청하거나 자동 탐험을 시작하지 않습니다."
+-            )
+-            .setNegativeButton("취소", null)
+-            .setPositiveButton("내용을 확인했고 동의합니다") { _, _ ->
++            .setTitle(R.string.location_disclosure_title)
++            .setMessage(R.string.location_disclosure_body)
++            .setNegativeButton(R.string.cancel, null)
++            .setPositiveButton(R.string.agree_start) { _, _ ->
+                 getSharedPreferences("my_earth_privacy", MODE_PRIVATE)
+                     .edit().putBoolean("location_disclosure_accepted_v1", true).apply()
+                 requestLocationPermissionOrStart()
+@@ -1197,10 +1123,11 @@ class MainActivity : Activity() {
+         }
+     }
+ 
+-    private fun showRecordingResumeSettings() {
++    private fun showRecordingResumeSettings(recommended: Boolean = false) {
+         val enabled = RecordingResume.enabled(this)
+         // This opt-in dialog is shown before requesting any additional permission.
+         val status = when {
++            !enabled && recommended -> R.string.resume_recommended
+             !enabled -> R.string.resume_off
+             !RecordingResume.fineLocation(this) || !RecordingResume.backgroundLocation(this) ->
+                 R.string.resume_needs_location
+@@ -1272,10 +1199,10 @@ class MainActivity : Activity() {
+             startLocationTrackingService()
+         } else {
+             AlertDialog.Builder(this)
+-                .setTitle("정확한 위치 권한이 필요합니다")
+-                .setMessage("약 12m 범위의 탐험 지도를 만들려면 정확한 위치 권한이 필요합니다. 설정에서 정확한 위치 권한을 허용한 뒤 다시 시작해 주세요.")
+-                .setPositiveButton("앱 설정 열기") { _, _ -> openAppSettings() }
+-                .setNegativeButton("닫기", null)
++                .setTitle(R.string.permission_required_title)
++                .setMessage(R.string.permission_required_body)
++                .setPositiveButton(R.string.open_app_settings) { _, _ -> openAppSettings() }
++                .setNegativeButton(R.string.close, null)
+                 .show()
+         }
+     }
+diff --git a/app/src/main/java/com/earthunlock/app/PrivacyPolicyActivity.kt b/app/src/main/java/com/earthunlock/app/PrivacyPolicyActivity.kt
+index 4bcccd7..fd3920e 100644
+--- a/app/src/main/java/com/earthunlock/app/PrivacyPolicyActivity.kt
++++ b/app/src/main/java/com/earthunlock/app/PrivacyPolicyActivity.kt
+@@ -9,6 +9,7 @@ import android.widget.ScrollView
+ import android.widget.TextView
+ 
+ class PrivacyPolicyActivity : Activity() {
++    override fun attachBaseContext(newBase: android.content.Context) = super.attachBaseContext(AppLocale.wrap(newBase))
+     override fun onCreate(savedInstanceState: Bundle?) {
+         super.onCreate(savedInstanceState)
+         val root = LinearLayout(this).apply {
+diff --git a/app/src/main/java/com/earthunlock/app/RecordingResume.kt b/app/src/main/java/com/earthunlock/app/RecordingResume.kt
+index 1f6e5e5..e8502b2 100644
+--- a/app/src/main/java/com/earthunlock/app/RecordingResume.kt
++++ b/app/src/main/java/com/earthunlock/app/RecordingResume.kt
+@@ -60,14 +60,14 @@ object RecordingResume {
+         if (!nm.areNotificationsEnabled()) return
+         val channel = "recording_resume"
+         nm.createNotificationChannel(NotificationChannel(channel,
+-            context.getString(R.string.resume_title), NotificationManager.IMPORTANCE_DEFAULT))
++            AppLocale.wrap(context).getString(R.string.resume_title), NotificationManager.IMPORTANCE_DEFAULT))
+         val open = PendingIntent.getActivity(context, 42, Intent(context, MainActivity::class.java),
+             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+         try {
+             nm.notify(REMINDER_ID, Notification.Builder(context, channel)
+                 .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+-                .setContentTitle(context.getString(R.string.resume_reminder_title))
+-                .setContentText(context.getString(R.string.resume_reminder_body))
++                .setContentTitle(AppLocale.wrap(context).getString(R.string.resume_reminder_title))
++                .setContentText(AppLocale.wrap(context).getString(R.string.resume_reminder_body))
+                 .setContentIntent(open)
+                 .setAutoCancel(true).build())
+         } catch (_: SecurityException) { /* Permission changed; never start a hidden tracker. */ }
+diff --git a/app/src/main/java/com/earthunlock/app/TimelineActivity.kt b/app/src/main/java/com/earthunlock/app/TimelineActivity.kt
+index d74401f..9e6e007 100644
+--- a/app/src/main/java/com/earthunlock/app/TimelineActivity.kt
++++ b/app/src/main/java/com/earthunlock/app/TimelineActivity.kt
+@@ -117,7 +117,14 @@ class TimelineActivity : Activity() {
+         header.addView(control("‹", R.string.timeline_back) { finish() }, widthHeight(dp(48), dp(48)))
+         header.addView(label(getString(R.string.timeline_title), 23f, ink, true).apply { gravity = Gravity.CENTER },
+             LinearLayout.LayoutParams(0, -2, 1f))
+-        header.addView(View(this), widthHeight(dp(48), 1))
++        val info = control("ⓘ", R.string.timeline_history_info) {
++            AlertDialog.Builder(this)
++                .setTitle(R.string.timeline_history_info)
++                .setMessage(getString(R.string.timeline_history_note) + "\n\n" + getString(R.string.timeline_dash_note))
++                .setPositiveButton(android.R.string.ok, null)
++                .show()
++        }.apply { textSize = 21f; setTextColor(muted) }
++        header.addView(info, widthHeight(dp(48), dp(48)))
+         root.addView(header, widthHeight(-1, -2))
+ 
+         val scroll = ScrollView(this).apply { isFillViewport = false; overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS }
+@@ -215,7 +222,9 @@ class TimelineActivity : Activity() {
+             gravity = Gravity.CENTER; setPadding(dp(12), dp(10), dp(12), dp(10))
+         }
+         mapFrame.addView(stateText, FrameLayout.LayoutParams(-1, -1))
+-        body.addView(mapFrame, widthHeight(-1, dp(234)))
++        // Reclaim the former 54dp footer without crowding small screens.
++        val mapHeight = (resources.configuration.screenHeightDp * 0.36f).toInt().coerceIn(254, 288)
++        body.addView(mapFrame, widthHeight(-1, dp(mapHeight)))
+         spacer(body, 12)
+         val metrics = LinearLayout(this).apply { gravity = Gravity.CENTER }
+         fun metric(title: Int): TextView {
+@@ -230,19 +239,6 @@ class TimelineActivity : Activity() {
+         metrics.addView(View(this).apply { setBackgroundColor(Color.rgb(226,231,228)) }, widthHeight(dp(1), dp(40)))
+         areaText = metric(R.string.timeline_area)
+         body.addView(metrics, widthHeight(-1, -2))
+-        spacer(body, 6)
+-        val help = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+-        help.addView(label(getString(R.string.timeline_history_summary), 12f, muted),
+-            LinearLayout.LayoutParams(0, -2, 1f))
+-        val info = control("ⓘ", R.string.timeline_history_info) {
+-            AlertDialog.Builder(this)
+-                .setTitle(R.string.timeline_history_info)
+-                .setMessage(getString(R.string.timeline_history_note) + "\n\n" + getString(R.string.timeline_dash_note))
+-                .setPositiveButton(android.R.string.ok, null)
+-                .show()
+-        }.apply { textSize = 21f; setTextColor(muted) }
+-        help.addView(info, widthHeight(dp(48), dp(48)))
+-        body.addView(help, widthHeight(-1, -2))
+         setContentView(root)
+         ViewCompat.requestApplyInsets(root)
+         renderCalendar()
+diff --git a/app/src/main/res/values-ja/strings.xml b/app/src/main/res/values-ja/strings.xml
+new file mode 100644
+index 0000000..87f3c1e
+--- /dev/null
++++ b/app/src/main/res/values-ja/strings.xml
+@@ -0,0 +1,223 @@
++<?xml version='1.0' encoding='utf-8'?>
++<resources>
++    <string name="app_name">MY EARTH</string>
++    <string name="header_title">MY EARTH</string>
++    <string name="current_location_button">◎ 現在地</string>
++    <string name="osm_attribution_desc">OpenStreetMap の著作権・ライセンス情報を開く</string>
++    <string name="current_location_marker">現在地</string>
++    <string name="explore_start">記録開始</string>
++    <string name="explore_stop">記録終了</string>
++    <string name="location_permission_settings">位置情報の権限</string>
++    <string name="privacy_policy">プライバシーポリシー</string>
++    <string name="language">言語設定</string>
++    <string name="location_disclosure_title">位置情報の収集と利用について</string>
++    <string name="cancel">キャンセル</string>
++    <string name="agree_start">同意して開始</string>
++    <string name="tracking_requested">● 記録開始を要求しました · GPS を確認中</string>
++    <string name="tracking_failed">記録を開始できませんでした。位置情報の権限と端末設定を確認してください。</string>
++    <string name="permission_required_title">正確な位置情報が必要です</string>
++    <string name="open_app_settings">アプリ設定を開く</string>
++    <string name="close">閉じる</string>
++    <string name="current_location_unavailable">現在地を取得できませんでした。記録を開始して再試行してください。</string>
++    <string name="exploration_summary">👣 私の足あと\n%1$s（地球全体の地図に対して）\n記録した面積 %2$s</string>
++    <string name="map_load_failed">地図を読み込めませんでした。しばらくしてから再試行してください。</string>
++    <string name="tracking_active">● 足あとを記録中 · GPS 位置情報を保存中</string>
++    <string name="tracking_inactive">● 記録停止中</string>
++    <string name="tracking_channel_name">MY EARTH 位置情報の記録</string>
++    <string name="tracking_notification_title">MY EARTH が足あとを記録中</string>
++    <string name="tracking_notification_text">通った道を自分だけの地図に記録しています。</string>
++    <string name="tracking_notification_stop">記録を停止</string>
++    <string name="language_dialog_title">アプリの言語を選択</string>
++    <string name="language_system">端末の言語に合わせる</string>
++    <string name="language_korean">한국어</string>
++    <string name="language_english">English</string>
++    <string name="nickname_accessibility">ニックネームを設定</string>
++    <string name="nickname_header">MY EARTH · %1$s</string>
++    <string name="nickname_header_empty">MY EARTH · ニックネーム設定</string>
++    <string name="nickname_hint">2〜12文字 · 文字、数字、アンダースコア</string>
++    <string name="nickname_create_title">ニックネームを作成</string>
++    <string name="nickname_change_title">ニックネームを変更</string>
++    <string name="nickname_message">MY EARTH で自分を表す名前です。2〜12文字で入力してください。</string>
++    <string name="save">保存</string>
++    <string name="nickname_invalid">文字、数字、アンダースコアを使用し、2〜12文字で入力してください。</string>
++    <string name="privacy_title">MY EARTH プライバシーについて</string>
++    <string name="brand_tagline">あなたの足あと、あなただけの地図。</string>
++    <string name="dashboard_menu">アプリメニュー</string>
++    <string name="dashboard_footsteps">👣 私の足あと</string>
++    <string name="dashboard_earth_percent">地球全体の地図に対して %1$s</string>
++    <string name="dashboard_area_accessibility">記録した面積：%1$s</string>
++    <string name="dashboard_recording">● 記録中</string>
++    <string name="dashboard_starting">● 開始中…</string>
++    <string name="dashboard_stopped">● 停止中</string>
++    <string name="resume_title">再起動後の自動記録</string>
++    <string name="resume_off">状態：オフ</string>
++    <string name="resume_needs_location">状態：正確な位置情報と常に許可する位置情報の権限が必要です</string>
++    <string name="resume_needs_notification">状態：記録通知を許可してください</string>
++    <string name="resume_needs_location_services">状態：端末の位置情報をオンにしてください</string>
++    <string name="resume_ready">状態：有効。記録中に再起動した場合、記録を再開します。</string>
++    <string name="resume_disclosure">MY EARTH は、端末の再起動後に足あとの記録を再開するため、アプリを閉じているときや使用していないときにも GPS の緯度・経度、精度、測定時刻を収集します。この機能に明示的に同意し、バックグラウンドでの位置情報を許可した場合に限り、再起動前に記録を開始し、停止していなければ記録を再開します。元の GPS 座標と移動経路は端末内に保存され、広告や分析には使用しません。記録中は通知が表示され、アプリまたは通知から停止できます。この機能を有効にせず手動記録を利用することもできます。</string>
++    <string name="resume_accept">同意して自動再開を有効にする</string>
++    <string name="resume_disable">自動再開をオフにする</string>
++    <string name="resume_settings">設定を開く</string>
++    <string name="resume_allow_always">常に許可</string>
++    <string name="resume_permission_instructions">アプリ情報 → 権限 → 位置情報 で正確な位置情報を有効にし、「%1$s」を選択してください。再起動後に記録を再開できるよう通知も許可してください。許可済みの場合は設定を閉じてください。</string>
++    <string name="resume_paused">● 記録の再開が必要です</string>
++    <string name="resume_reminder_title">MY EARTH の記録が一時停止しています</string>
++    <string name="resume_reminder_body">アプリを開いて記録を再開し、位置情報と通知の権限を確認してください。</string>
++    <string name="setup_brand">はじめに</string>
++    <string name="setup_title">世界をあなただけの地図に。</string>
++    <string name="setup_intro">最初に設定して、あとは足あとを残しましょう。</string>
++    <string name="setup_google">Google アカウント</string>
++    <string name="setup_google_body">アカウントに接続、または既存のアカウントを復元します。</string>
++    <string name="setup_backup">クラウドバックアップ</string>
++    <string name="setup_backup_body">端末を変更しても公開済みの地図を保護します。</string>
++    <string name="setup_location">位置情報の権限</string>
++    <string name="setup_location_body">記録のために正確な位置情報を許可します。</string>
++    <string name="setup_resume">再起動後の自動記録</string>
++    <string name="setup_resume_body">再起動後も記録を再開できます。</string>
++    <string name="setup_finish">地図を開く</string>
++    <string name="setup_skip_note">任意の設定は後から変更できます。「記録開始」を選択するまで記録は始まりません。</string>
++    <string name="setup_action">設定</string>
++    <string name="setup_done">準備完了</string>
++    <string name="setup_pending">未設定 · 任意</string>
++    <string name="setup_google_first">先に Google アカウントに接続</string>
++    <string name="setup_permissions_needed">権限が必要です</string>
++    <string name="setup_progress">4項目中 %1$d 項目の準備完了</string>
++    <string name="setup_location_first">先に正確な位置情報を許可してから自動再開を設定してください。</string>
++    <string name="setup_save_failed">設定を保存できませんでした。再試行してください。</string>
++    <string name="setup_location_agree">同意して位置情報を許可</string>
++    <string name="setup_location_denied">通った道の地図を公開するには正確な位置情報が必要です。設定で許可するか、記録せずに続けてください。</string>
++    <string name="setup_location_disclosure">MY EARTH は、記録を明示的に開始した場合にのみ GPS の緯度・経度、精度、測定時刻を収集し、現在地の表示と移動経路周辺の地図の公開に利用します。記録は停止するまで、画面が消えているときや他のアプリを使用中も Android のフォアグラウンドサービスで継続し、記録通知を表示します。元の GPS 座標、移動経路、時刻は端末内に保存されます。クラウドバックアップに別途同意した場合、公開済みの 5m 地図セルの識別子のみが Firebase に保存されます。元の GPS や時系列の移動経路はアップロードされません。地図表示のため地図タイル提供元に地図領域のリクエストを送信する場合があります。この手順では位置情報の権限のみを許可し、「記録開始」を選択するまで記録しません。再起動後の自動記録には別途同意と権限が必要です。</string>
++    <string name="setup_backup_consent_title">クラウドバックアップを有効にしますか？</string>
++    <string name="setup_backup_consent_body">Google アカウントに接続するだけではバックアップは開始されません。同意すると公開済みの地図セル識別子のみがクラウドに保存されます。元の GPS 座標と時系列の移動経路はアップロードされません。既存のクラウドの地図セルと端末の地図セルは統合されます。</string>
++    <string name="setup_backup_decline">アカウント接続のみ</string>
++    <string name="setup_backup_accept">同意してバックアップを有効にする</string>
++    <string name="timeline_title">私の足あと</string>
++    <string name="timeline_back">戻る</string>
++    <string name="timeline_previous_month">前月</string>
++    <string name="timeline_next_month">翌月</string>
++    <string name="timeline_month_format">yyyy年M月</string>
++    <string name="timeline_date_format">M月d日 EEEE</string>
++    <string name="timeline_month_total">月間合計 · %1$s</string>
++    <string name="timeline_loading">記録を読み込み中…</string>
++    <string name="timeline_distance">移動距離</string>
++    <string name="timeline_area">新規公開面積</string>
++    <string name="timeline_no_record">この日の端末内記録はありません</string>
++    <string name="timeline_future">未来の日付</string>
++    <string name="timeline_failed">記録を読み込めませんでした。別の日付を選択してください。</string>
++    <string name="timeline_history_note">日付は端末のタイムゾーンに基づきます。各移動区間は終了時の測定日時に集計されます。面積はすべての公開面積の増分が確認できる場合のみ表示されます。旧バージョンでは日別の新規公開面積を記録していません。クラウドの地図バックアップでは時系列の移動経路は復元されません。</string>
++    <string name="timeline_attribution_link">OpenStreetMap contributors · ODbL — 地図ライセンスを開く</string>
++    <string name="timeline_zoom_in">拡大</string>
++    <string name="timeline_zoom_out">縮小</string>
++    <string name="timeline_history_summary">端末のタイムゾーン · — は確認不可</string>
++    <string name="timeline_history_info">記録について</string>
++    <string name="timeline_dash_note">「—」は端末内の記録から日別の数値を確認できないことを表します。0 は実測値がゼロであることを表します。旧バージョンの記録には移動距離があっても日別の正確な新規公開面積がない場合があります。</string>
++    <string name="language_japanese">日本語</string>
++    <string name="permission_required_body">移動経路の周囲12mの地図を公開するには正確な位置情報が必要です。アプリ設定で許可してから再試行してください。</string>
++    <string name="location_disclosure_body">MY EARTH は、記録を明示的に開始した場合にのみ GPS の緯度・経度、精度、測定時刻を処理し、現在地を表示して通った道の周辺の地図を公開します。\n\n記録を停止するまで、画面が消えているときや他のアプリを使用中も Android のフォアグラウンドサービスで位置情報の記録を継続し、記録通知を表示します。\n\n元の GPS 座標と時系列の移動経路は端末内に保存します。クラウドバックアップに別途同意した場合に限り公開済みの 5m 地図セル識別子を Firebase に保存します。元の GPS や経路はアップロードされません。地図表示のためタイル提供元へ地図領域のリクエストを送信する場合があります。\n\n同意しない場合は位置情報の権限を要求せず、記録を開始しません。</string>
++    <string name="privacy_body">MY EARTH プライバシーポリシー（0.10.56）\n運営者・お問い合わせ：MY EARTH · headjin486@gmail.com\n\n1. 取り扱う情報と目的\n記録を開始した場合、GPS の緯度・経度、精度、時刻を処理し、現在地の表示、訪問済み地図の公開、記録統計を提供します。Firebase Authentication は匿名 ID と任意の Google アカウントの連携・復元に利用します。\n\n2. 位置情報の記録\n記録は利用者が開始し、アプリまたは通知から停止できます。画面が消えているときや他のアプリを使用中もフォアグラウンドサービスで記録します。再起動後の自動再開は別途同意し、正確な位置情報、バックグラウンド位置情報、通知を許可し、再起動前に記録中だった場合に限り、アプリを閉じているときや使用していないときにも位置情報を収集します。自動再開の無効化、記録の停止、権限の取り消しが可能です。\n\n3. 保存と保持\n元の GPS 座標、時刻、移動経路は端末内のアプリ専用 SQLite に保存され、クラウドの地図バックアップには送信されません。アプリデータの消去またはアンインストールにより端末内の記録は削除されます。Android の自動バックアップは無効です。別途バックアップに同意した場合のみ、公開済みの 5m 地図セル識別子を Firebase Cloud Firestore のソウルリージョンに UID ごとに保存します。新規バックアップ設定には Google 連携が必要です。旧匿名バックアップは連携するまで既存 UID に紐づきます。バックアップの無効化と削除は別の操作であり、クラウドのデータは削除を要求するまで保存されます。\n\n4. 外部サービス\nFirebase Authentication：認証とアカウント連携。Cloud Firestore：任意の地図セルバックアップ。OpenStreetMap ベースの地図提供元：地図表示のため IP アドレス、リクエストした地図領域、アクセス時刻が処理される場合があります。広告や分析目的で位置情報は収集しません。\n\n5. 利用者の選択\nAndroid の設定から権限を取り消し、アプリから記録、自動再開、バックアップを停止できます。アカウントおよびクラウドデータの削除を要求できます。端末内の記録とクラウドバックアップは別々です。\n\n6. お問い合わせ\nheadjin486@gmail.com</string>
++    <string name="menu_profile">マイプロフィール</string>
++    <string name="menu_account">アカウントとバックアップ</string>
++    <string name="menu_location">位置情報と記録設定</string>
++    <string name="menu_version">アプリバージョン %1$s</string>
++    <string name="account_short">☁ バックアップ</string>
++    <string name="setting_on">オン</string>
++    <string name="setting_off">オフ</string>
++    <string name="account_connected">Google アカウント接続済み</string>
++    <string name="account_connect">Google アカウントに接続</string>
++    <string name="account_unconnected">Google アカウント：未接続</string>
++    <string name="account_anonymous">Google アカウント：端末の匿名アカウント</string>
++    <string name="account_email">Google アカウント：%1$s</string>
++    <string name="backup_enabled">クラウドバックアップ：オン</string>
++    <string name="backup_disabled">クラウドバックアップ：オフ</string>
++    <string name="backup_now">今すぐバックアップ</string>
++    <string name="backup_off">バックアップをオフ</string>
++    <string name="backup_off_note">自動バックアップのみ停止します。既存のクラウドデータと端末の記録は保持されます。</string>
++    <string name="backup_connect_first">別の端末で地図を復元できるよう先に Google アカウントに接続してください。バックアップは別途同意した場合のみ開始します。</string>
++    <string name="account_restore">既存の Google アカウントから復元</string>
++    <string name="account_restore_note">バックアップに使用した Google アカウントにログインしてください。バックアップに同意すると、そのアカウントと端末の公開済み地図セルを統合します。日別経路、GPS 履歴、時刻は復元できません。</string>
++    <string name="account_management">アカウント管理</string>
++    <string name="account_status">アカウントとバックアップの状態</string>
++    <string name="account_delete">アカウントとクラウドデータを削除</string>
++    <string name="backup_checking">最終バックアップを確認中…</string>
++    <string name="backup_scope">バックアップ対象は公開済みの 5m 地図セルのみです。元の GPS 座標、時刻、日別経路、タイムライン履歴はバックアップ・復元されません。</string>
++    <string name="resume_recommended">オンを推奨 · 未同意</string>
++    <string name="compass_north">地図を北向きに戻す</string>
++    <string name="delete_warning">MY EARTH の Firebase アカウントとすべてのクラウドバックアップを完全に削除します。復元はできません。端末内の GPS 移動記録と地図データは保持されます。</string>
++    <string name="delete_title">アカウントとクラウドデータを削除しますか？</string>
++    <string name="delete_permanent">完全に削除</string>
++    <string name="diag_unknown">確認不可</string>
++    <string name="diag_none">なし</string>
++    <string name="diag_na">該当なし</string>
++    <string name="diag_signing_history">現在の署名 SHA-1：\n%1$s\n署名履歴 SHA-1：\n%2$s</string>
++    <string name="diag_signing">現在の署名 SHA-1：\n%1$s</string>
++    <string name="diag_sign_fail">アプリ署名を確認できません</string>
++    <string name="diag_version">アプリバージョン：%1$s</string>
++    <string name="diag_package">パッケージ：%1$s</string>
++    <string name="diag_installer">インストール元：%1$s</string>
++    <string name="diag_project">Firebase プロジェクト：%1$s</string>
++    <string name="login_failure">Google ログインに失敗しました</string>
++    <string name="login_diagnostics_body">Google アカウントに接続できませんでした。\n再試行してください。問題が続く場合は診断情報をコピーし、お問い合わせください。既存の記録は変更されません。（エラー10）</string>
++    <string name="login_copy">診断情報をコピー</string>
++    <string name="login_clip">MY EARTH ログイン診断</string>
++    <string name="login_copied">診断情報をコピーしました。</string>
++    <string name="login_config">Google ログイン設定がありません。サポートへお問い合わせください。</string>
++    <string name="login_detail">Google ログイン失敗：%1$s</string>
++    <string name="login_token">Google の認証トークンを取得できませんでした。ログイン設定を確認してください。</string>
++    <string name="login_expired">ログインの有効期限が切れました。再ログインしてください。</string>
++    <string name="login_reauth">再認証に失敗しました：%1$s</string>
++    <string name="login_done">Google ログイン完了。バックアップの利用を選択してください。</string>
++    <string name="login_restore_failure">復元用のログインに失敗しました：%1$s</string>
++    <string name="login_already">Google アカウントはすでに接続済みです。</string>
++    <string name="login_linked">Google アカウントに連携しました。</string>
++    <string name="login_link_failure_restore">アカウント連携に失敗しました：%1$s。登録済みの Google アカウントの場合は既存の Google アカウントから復元を選択してください。</string>
++    <string name="login_anon_failure">匿名アカウントを準備できませんでした。</string>
++    <string name="login_link_failure">アカウント連携に失敗しました：%1$s</string>
++    <string name="login_anon_create">匿名アカウントの作成に失敗しました：%1$s</string>
++    <string name="login_code">Google ログインエラー：%1$d</string>
++    <string name="login_process">ログイン処理エラー：%1$s</string>
++    <string name="delete_no_account">削除する MY EARTH アカウントがありません。</string>
++    <string name="delete_reauth_config">Google 再認証設定を確認できません。サポートメールで削除を依頼してください。</string>
++    <string name="delete_done">Firebase アカウントとクラウドバックアップを削除しました。端末内の GPS 記録は保持されます。</string>
++    <string name="delete_contact">サポートメールで削除を依頼してください。</string>
++    <string name="delete_failed">アカウント削除を完了できませんでした。自動バックアップは停止しました：%1$s</string>
++    <string-array name="timeline_weekdays">
++        <item>日</item>
++        <item>月</item>
++        <item>火</item>
++        <item>水</item>
++        <item>木</item>
++        <item>金</item>
++        <item>土</item>
++    </string-array>
++    <string name="backup_is_off">クラウドバックアップはオフです。</string>
++    <string name="backup_recent">前回のバックアップから間もないため自動バックアップをスキップしました。</string>
++    <string name="backup_busy">バックアップ中です。</string>
++    <string name="backup_begin">バックアップ開始：認証を確認中…</string>
++    <string name="backup_no_auth">バックアップ失敗：ユーザー認証を確認できません。</string>
++    <string name="backup_auth_error">バックアップ失敗：Firebase 認証エラー – %1$s</string>
++    <string name="backup_error">バックアップ失敗：%1$s</string>
++    <string name="backup_bad_uid">バックアップ失敗：アカウント識別子がありません。</string>
++    <string name="backup_lookup">既存のクラウド地図を確認中…</string>
++    <string name="backup_merge">クラウドの %1$d セルを確認。端末の地図と統合中…</string>
++    <string name="backup_delta">全 %1$d セルのうち新規 %2$d セルをクラウドに追加中…</string>
++    <string name="backup_process_error">バックアップ失敗：データ処理エラー – %1$s</string>
++    <string name="backup_read_error">バックアップ失敗：クラウド読み込みエラー – %1$s</string>
++    <string name="backup_no_account">まだアカウントに接続していません。</string>
++    <string name="backup_no_history">完了したクラウドバックアップはまだありません。</string>
++    <string name="backup_last_error">最終バックアップ時刻を確認できませんでした。</string>
++    <string name="delete_not_signed_in">ログイン中のアカウントが見つかりません。</string>
++    <string name="delete_unknown">原因を確認できません。</string>
++    <string name="delete_unknown_error">不明なエラー</string>
++    <string name="delete_anonymous_recent">クラウドバックアップは削除されましたが、匿名アカウントの削除には最近の認証が必要です。%1$s に削除を依頼してください。詳細：%2$s</string>
++    <string name="delete_recent">クラウドバックアップは削除されましたが、アカウント削除には最近の認証が必要です。再ログインして再試行してください。詳細：%1$s</string>
++    <string name="delete_auth_error">クラウドバックアップは削除されましたが、Firebase アカウントを削除できませんでした。接続とログイン状態を確認するか、%1$s に削除を依頼してください。詳細：%2$s</string>
++    <string name="backup_time_error">地図は保存されましたが、バックアップ時刻を記録できませんでした：%1$s</string>
++    <string name="backup_synced">バックアップ完了：全 %1$d セルが同期済みです。バックアップ時刻を更新しました。</string>
++    <string name="backup_success">バックアップ完了：端末の全 %1$d セル中 %2$d セルを追加、クラウドの %3$d セル中 %4$d セルを復元。</string>
++    <string name="backup_write_error">バックアップ失敗：クラウド書き込みエラー – %1$s</string>
++    <string name="backup_last">最終バックアップ：%1$s</string>
++    <string name="delete_chunks_error">クラウドバックアップを削除できなかったため、アカウントは削除されていません。再試行してください。詳細：%1$s</string>
++    <string name="delete_process_error">クラウドバックアップの削除処理に失敗したため、アカウントは削除されていません。詳細：%1$s</string>
++    <string name="delete_query_error">クラウドバックアップを確認できなかったため、アカウントは削除されていません。接続後に再試行してください。詳細：%1$s</string>
++</resources>
+\ No newline at end of file
+diff --git a/app/src/main/res/values-ko/strings.xml b/app/src/main/res/values-ko/strings.xml
+index e7cb16c..a281271 100644
+--- a/app/src/main/res/values-ko/strings.xml
++++ b/app/src/main/res/values-ko/strings.xml
+@@ -1,4 +1,4 @@
+-<?xml version="1.0" encoding="utf-8"?>
++<?xml version='1.0' encoding='utf-8'?>
+ <resources>
+     <string name="app_name">MY EARTH</string>
+     <string name="header_title">MY EARTH</string>
+@@ -11,13 +11,13 @@
+     <string name="privacy_policy">개인정보 처리방침</string>
+     <string name="language">언어 설정</string>
+     <string name="location_disclosure_title">위치 정보 사용 안내</string>
+-    <string name="location_disclosure_body">자동 기록을 켜면 이동 중 GPS 위치를 수집해 현재 위치를 표시하고 걸어온 길 주변을 나만의 지도에 기록합니다. 위치와 발자취 기록은 이 기기의 앱 내부 데이터베이스에 저장됩니다. 다른 화면을 사용하더라도 사용자가 중지할 때까지 위치 기록이 계속되며 Android 포그라운드 서비스 알림이 표시됩니다. Android 13 이상에서 알림 권한을 거부한 경우 알림 창 대신 시스템 작업 관리자에 표시될 수 있습니다. 지도를 표시하기 위해 지도 제공자에 지도 영역 요청이 전송될 수 있습니다. 현재 버전은 계정 동기화 기능을 제공하지 않습니다.</string>
++    <string name="location_disclosure_body">MY EARTH는 사용자가 직접 기록을 시작한 경우에만 GPS 위도·경도, 정확도, 측정 시각을 처리하여 현재 위치를 표시하고 지나간 길 주변의 지도를 공개합니다.\n\n화면이 꺼지거나 다른 앱을 사용하더라도 기록을 중지할 때까지 Android 포그라운드 서비스로 위치 기록이 계속되며 기록 알림이 표시됩니다.\n\n원본 GPS 좌표와 시간순 이동 경로는 기기 내부에 저장합니다. 별도 클라우드 백업에 동의한 경우에만 공개된 5m 지도 셀 식별자를 Firebase에 저장하며 원본 GPS와 경로는 업로드하지 않습니다. 지도 표시를 위해 지도 타일 제공자에 영역 요청이 전송될 수 있습니다.\n\n동의하지 않으면 위치 권한을 요청하거나 기록을 시작하지 않습니다.</string>
+     <string name="cancel">취소</string>
+     <string name="agree_start">동의하고 시작</string>
+     <string name="tracking_requested">● 탐험 시작 요청됨 · GPS 연결 확인 중</string>
+     <string name="tracking_failed">탐험을 시작하지 못했습니다. 위치 권한과 기기 설정을 확인하세요.</string>
+     <string name="permission_required_title">정확한 위치 권한이 필요합니다</string>
+-    <string name="permission_required_body">약 10m 범위의 탐험 지도를 만들려면 정확한 위치 권한이 필요합니다. 설정에서 정확한 위치 권한을 허용한 뒤 다시 시작해 주세요.</string>
++    <string name="permission_required_body">이동 경로 주변 12m 반경의 지도를 공개하려면 정확한 위치 권한이 필요합니다. 앱 설정에서 정확한 위치를 허용한 뒤 다시 시작해 주세요.</string>
+     <string name="open_app_settings">앱 설정 열기</string>
+     <string name="close">닫기</string>
+     <string name="current_location_unavailable">현재 위치를 확인하지 못했습니다. 자동 기록을 시작해 주세요.</string>
+@@ -36,14 +36,14 @@
+     <string name="nickname_accessibility">탐험가 닉네임 설정</string>
+     <string name="nickname_header">MY EARTH · %1$s</string>
+     <string name="nickname_header_empty">MY EARTH · 닉네임 설정</string>
+-    <string name="nickname_hint">2~12자 · 한글, 영문, 숫자, 밑줄</string>
++    <string name="nickname_hint">2~12자 · 문자, 숫자, 밑줄</string>
+     <string name="nickname_create_title">나의 닉네임 만들기</string>
+     <string name="nickname_change_title">닉네임 변경</string>
+     <string name="nickname_message">MY EARTH에서 나를 표시하는 이름입니다. 닉네임은 2~12자로 입력해 주세요.</string>
+     <string name="save">저장</string>
+-    <string name="nickname_invalid">2~12자 한글·영문·숫자·밑줄만 사용할 수 있습니다.</string>
++    <string name="nickname_invalid">2~12자 문자·숫자·밑줄만 사용할 수 있습니다.</string>
+     <string name="privacy_title">MY EARTH 개인정보 처리 안내</string>
+-    <string name="privacy_body">MY EARTH 개인정보 처리방침 (0.10.52)\n운영자 및 문의: MY EARTH · headjin486@gmail.com\n\n1. 처리하는 정보와 목적\n사용자가 시작한 발자취 기록을 위해 GPS 위도·경도, 정확도, 시각을 처리하여 현재 위치, 지도 해금, 이동 통계를 제공합니다. Firebase 인증은 익명 UID 및 선택한 Google 계정 연결·복구에 이용합니다.\n\n2. 위치 기록\n기록은 사용자가 직접 시작하고 앱 또는 알림에서 종료할 수 있습니다. 화면이 꺼지거나 다른 앱을 사용하는 동안에도 포그라운드 서비스가 위치를 처리합니다. 재부팅 후 자동 재개는 별도로 동의하고 정확한 위치·항상 허용·알림 권한을 허용한 경우에만 사용하며, 재부팅 전 기록이 진행 중이었을 때 앱이 닫혀 있거나 사용 중이 아닐 때에도 위치를 수집합니다. 자동 재개를 끄거나 기록을 종료하거나 권한을 철회할 수 있습니다.\n\n3. 저장 및 보유\n원본 GPS 좌표, 시각 및 이동 경로는 기기 내부 앱 전용 SQLite에 저장되며 클라우드 지도 백업으로 전송하지 않습니다. 앱 데이터 삭제 또는 제거 시 로컬 기록은 삭제됩니다. Android 자동 백업은 꺼져 있습니다. Google 계정 연결 및 별도 백업 동의 시 해금된 5m 지도 셀 식별자만 Firebase Cloud Firestore 서울 리전에 UID별로 보관합니다. 백업 끄기와 서버 백업 삭제는 별개이며, 서버 백업은 이용자가 삭제할 때까지 보유합니다.\n\n4. 외부 서비스\nFirebase Authentication: 인증 및 Google 계정 연결. Firebase Cloud Firestore: 선택적 해금 지도 셀 백업. OpenStreetMap 기반 지도 공급자: 지도 타일 요청 과정에서 IP, 요청 영역, 접속 시각 처리 가능. 광고·분석 목적으로 위치를 수집하지 않습니다.\n\n5. 이용자의 선택\nAndroid 설정에서 위치 및 알림 권한을 철회할 수 있고, 앱에서 기록·자동 재개·클라우드 백업을 끄거나 계정 및 클라우드 데이터 삭제를 요청할 수 있습니다. 서버 백업 삭제와 기기 내부 기록 삭제는 별개입니다.\n\n6. 문의\nheadjin486@gmail.com</string>
++    <string name="privacy_body">MY EARTH 개인정보 처리방침 (0.10.56)\n운영자 및 문의: MY EARTH · headjin486@gmail.com\n\n1. 처리하는 정보와 목적\n사용자가 시작한 발자취 기록을 위해 GPS 위도·경도, 정확도, 시각을 처리하여 현재 위치, 지도 해금, 이동 통계를 제공합니다. Firebase 인증은 익명 UID 및 선택한 Google 계정 연결·복구에 이용합니다.\n\n2. 위치 기록\n기록은 사용자가 직접 시작하고 앱 또는 알림에서 종료할 수 있습니다. 화면이 꺼지거나 다른 앱을 사용하는 동안에도 포그라운드 서비스가 위치를 처리합니다. 재부팅 후 자동 재개는 별도로 동의하고 정확한 위치·항상 허용·알림 권한을 허용한 경우에만 사용하며, 재부팅 전 기록이 진행 중이었을 때 앱이 닫혀 있거나 사용 중이 아닐 때에도 위치를 수집합니다. 자동 재개를 끄거나 기록을 종료하거나 권한을 철회할 수 있습니다.\n\n3. 저장 및 보유\n원본 GPS 좌표, 시각 및 이동 경로는 기기 내부 앱 전용 SQLite에 저장되며 클라우드 지도 백업으로 전송하지 않습니다. 앱 데이터 삭제 또는 제거 시 로컬 기록은 삭제됩니다. Android 자동 백업은 꺼져 있습니다. 별도 백업 동의 시 해금된 5m 지도 셀 식별자만 Firebase Cloud Firestore 서울 리전에 UID별로 보관합니다. 새 백업 설정에는 Google 연결이 필요하며 이전 익명 계정 백업은 연결하기 전까지 기존 UID에 귀속됩니다. 백업 끄기와 서버 백업 삭제는 별개이며, 서버 백업은 이용자가 삭제할 때까지 보유합니다.\n\n4. 외부 서비스\nFirebase Authentication: 인증 및 Google 계정 연결. Firebase Cloud Firestore: 선택적 해금 지도 셀 백업. OpenStreetMap 기반 지도 공급자: 지도 타일 요청 과정에서 IP, 요청 영역, 접속 시각 처리 가능. 광고·분석 목적으로 위치를 수집하지 않습니다.\n\n5. 이용자의 선택\nAndroid 설정에서 위치 및 알림 권한을 철회할 수 있고, 앱에서 기록·자동 재개·클라우드 백업을 끄거나 계정 및 클라우드 데이터 삭제를 요청할 수 있습니다. 서버 백업 삭제와 기기 내부 기록 삭제는 별개입니다.\n\n6. 문의\nheadjin486@gmail.com</string>
+     <string name="brand_tagline">내가 걸어온 길, 나만의 지도가 되다.</string>\n    <string name="dashboard_menu">앱 메뉴</string>
+     <string name="dashboard_footsteps">👣 나의 발자취</string>
+     <string name="dashboard_earth_percent">지구 전체 지도 대비 %1$s</string>
+@@ -51,7 +51,6 @@
+     <string name="dashboard_recording">● 기록 중</string>
+     <string name="dashboard_starting">● 시작 중…</string>
+     <string name="dashboard_stopped">● 기록 중지</string>
+-
+     <string name="resume_title">재부팅 후 자동 기록</string>
+     <string name="resume_off">상태: 꺼짐</string>
+     <string name="resume_needs_location">상태: 정확한 위치 및 항상 허용 권한 필요</string>
+@@ -67,7 +66,6 @@
+     <string name="resume_paused">● 기록 재개 필요</string>
+     <string name="resume_reminder_title">MY EARTH 기록이 일시 중지되었습니다</string>
+     <string name="resume_reminder_body">앱을 열어 기록을 다시 시작하고 위치 및 알림 권한을 확인해 주세요.</string>
+-
+     <string name="setup_brand">시작하기</string>
+     <string name="setup_title">내가 걸어온 길, 나만의 지도.</string>
+     <string name="setup_intro">처음 한 번 설정하고 발자취를 남겨보세요.</string>
+@@ -96,7 +94,6 @@
+     <string name="setup_backup_consent_body">Google 계정 연결만으로는 백업이 시작되지 않습니다. 동의하면 해금된 지도 셀 식별자만 클라우드에 저장됩니다. 원본 GPS 좌표와 시간순 이동 경로는 업로드하지 않습니다. 기존 클라우드 지도 기록은 휴대폰의 지도 기록과 병합됩니다.</string>
+     <string name="setup_backup_decline">계정 연결만 유지</string>
+     <string name="setup_backup_accept">동의하고 백업 켜기</string>
+-
+     <string name="timeline_title">나의 발자취</string>
+     <string name="timeline_back">뒤로</string>
+     <string name="timeline_previous_month">이전 달</string>
+@@ -111,11 +108,115 @@
+     <string name="timeline_future">미래 날짜</string>
+     <string name="timeline_failed">기록을 불러오지 못했습니다. 다른 날짜를 선택해 주세요.</string>
+     <string name="timeline_history_note">날짜는 기기 시간대 기준입니다. 이동 구간은 마지막 측정 시각의 날짜에 집계합니다. 이전 버전의 일별 신규 공개 면적은 확인할 수 없으며, 클라우드 지도 백업에는 날짜별 경로가 포함되지 않습니다.</string>
+-    <string-array name="timeline_weekdays"><item>일</item><item>월</item><item>화</item><item>수</item><item>목</item><item>금</item><item>토</item></string-array>
++    <string-array name="timeline_weekdays">
++        <item>일</item>
++        <item>월</item>
++        <item>화</item>
++        <item>수</item>
++        <item>목</item>
++        <item>금</item>
++        <item>토</item>
++    </string-array>
+     <string name="timeline_attribution_link">OpenStreetMap contributors · ODbL — 지도 라이선스 열기</string>
+     <string name="timeline_zoom_in">지도 확대</string>
+     <string name="timeline_zoom_out">지도 축소</string>
+     <string name="timeline_history_summary">기기 시간대 기준 · —는 확인 불가</string>
+     <string name="timeline_history_info">기록 기준 안내</string>
+     <string name="timeline_dash_note">—는 기기에 남은 기록으로 해당 수치를 확인할 수 없다는 뜻입니다. 0은 확인된 값이 0이라는 뜻입니다. 과거 기록은 이동 거리는 남아 있어도 일별 신규 공개 면적을 확인할 수 없을 수 있습니다.</string>
+-</resources>
++    <string name="language_japanese">日本語</string>
++    <string name="menu_profile">내 프로필</string>
++    <string name="menu_account">계정 및 백업</string>
++    <string name="menu_location">위치 및 기록 설정</string>
++    <string name="menu_version">앱 버전 %1$s</string>
++    <string name="account_short">☁ 백업 · 계정</string>
++    <string name="setting_on">ON</string>
++    <string name="setting_off">OFF</string>
++    <string name="account_connected">Google 계정 연결됨</string>
++    <string name="account_connect">Google 계정 연결</string>
++    <string name="account_unconnected">Google 계정: 연결되지 않음</string>
++    <string name="account_anonymous">Google 계정: 기기 익명 계정</string>
++    <string name="account_email">Google 계정: %1$s</string>
++    <string name="backup_enabled">클라우드 백업: 사용 중</string>
++    <string name="backup_disabled">클라우드 백업: 꺼짐</string>
++    <string name="backup_now">지금 백업</string>
++    <string name="backup_off">백업 끄기</string>
++    <string name="backup_off_note">자동 백업만 중지됩니다. 기존 클라우드 데이터와 기기 내 기록은 유지됩니다.</string>
++    <string name="backup_connect_first">기기 변경 시 지도를 복원하려면 먼저 Google 계정을 연결해 주세요. 별도 동의 후에만 백업이 시작됩니다.</string>
++    <string name="account_restore">기존 Google 계정으로 복원</string>
++    <string name="account_restore_note">백업에 사용한 Google 계정에 로그인하세요. 백업 동의 후 해당 계정의 공개 지도 셀과 이 기기의 공개 셀을 병합합니다. 날짜별 경로, GPS 기록, 시각은 복원되지 않습니다.</string>
++    <string name="account_management">계정 관리</string>
++    <string name="account_status">계정 및 백업 상태</string>
++    <string name="account_delete">계정 및 클라우드 데이터 삭제</string>
++    <string name="backup_checking">마지막 정상 백업 확인 중…</string>
++    <string name="backup_scope">백업 대상: 공개된 5m 지도 셀만. 원본 GPS 좌표, 시각, 날짜별 경로 및 타임라인 이력은 백업·복원되지 않습니다.</string>
++    <string name="resume_recommended">ON 권장 · 아직 미동의</string>
++    <string name="compass_north">지도 방향을 북쪽으로 초기화</string>
++    <string name="delete_warning">Firebase 로그인 계정과 이 계정의 모든 MY EARTH 클라우드 백업을 영구 삭제합니다. 삭제 후 복구할 수 없습니다. 기기 내부 GPS 이동 기록과 지도 데이터는 유지됩니다.</string>
++    <string name="delete_title">계정과 클라우드 데이터를 삭제할까요?</string>
++    <string name="delete_permanent">영구 삭제</string>
++    <string name="diag_unknown">확인 불가</string>
++    <string name="diag_none">없음</string>
++    <string name="diag_na">해당 없음</string>
++    <string name="diag_signing_history">현재 앱 서명 SHA-1:\n%1$s\n서명 이력 SHA-1:\n%2$s</string>
++    <string name="diag_signing">현재 앱 서명 SHA-1:\n%1$s</string>
++    <string name="diag_sign_fail">앱 서명 확인 불가</string>
++    <string name="diag_version">앱 버전: %1$s</string>
++    <string name="diag_package">패키지: %1$s</string>
++    <string name="diag_installer">설치 출처: %1$s</string>
++    <string name="diag_project">Firebase 프로젝트: %1$s</string>
++    <string name="login_failure">Google 로그인 실패</string>
++    <string name="login_diagnostics_body">Google 계정 연결을 완료하지 못했습니다.\n다시 시도해 주세요. 문제가 지속되면 진단 정보를 복사하여 문의해 주세요. 기존 탐험 기록은 변경되지 않습니다. (오류 코드 10)</string>
++    <string name="login_copy">진단 정보 복사</string>
++    <string name="login_clip">MY EARTH 로그인 진단</string>
++    <string name="login_copied">진단 정보를 복사했습니다.</string>
++    <string name="login_config">Firebase 설정에 Google 로그인 정보가 없습니다. Google 로그인 사용 설정 후 google-services.json을 갱신해야 합니다.</string>
++    <string name="login_detail">Google 로그인 실패: %1$s</string>
++    <string name="login_token">Google 인증 토큰을 받지 못했습니다. Firebase Google 로그인 설정을 확인하세요.</string>
++    <string name="login_expired">로그인 세션이 만료되었습니다. 다시 로그인해 주세요.</string>
++    <string name="login_reauth">계정 재인증 실패: %1$s</string>
++    <string name="login_done">Google 계정 로그인 완료. 백업 동의 여부를 선택해 주세요.</string>
++    <string name="login_restore_failure">기록 복원 로그인 실패: %1$s</string>
++    <string name="login_already">이미 Google 계정이 연결되어 있습니다.</string>
++    <string name="login_linked">현재 탐험 기록을 Google 계정에 연결했습니다.</string>
++    <string name="login_link_failure_restore">계정 연결 실패: %1$s. 이미 사용 중인 Google 계정이라면 \'기존 Google 계정으로 복원\'을 선택하세요.</string>
++    <string name="login_anon_failure">익명 계정을 준비하지 못했습니다.</string>
++    <string name="login_link_failure">계정 연결 실패: %1$s</string>
++    <string name="login_anon_create">익명 계정 생성 실패: %1$s</string>
++    <string name="login_code">Google 로그인 오류: %1$d</string>
++    <string name="login_process">로그인 처리 오류: %1$s</string>
++    <string name="delete_no_account">삭제할 MY EARTH 계정이 없습니다.</string>
++    <string name="delete_reauth_config">Google 재인증 설정을 확인할 수 없습니다. 문의 이메일로 삭제를 요청해 주세요.</string>
++    <string name="delete_done">Firebase 계정과 클라우드 백업을 삭제했습니다. 기기 내부 GPS 기록은 유지됩니다.</string>
++    <string name="delete_contact">문의 이메일로 삭제를 요청해 주세요.</string>
++    <string name="delete_failed">계정 삭제를 완료하지 못했습니다. 클라우드 자동 백업은 중지했습니다: %1$s</string>
++    <string name="backup_is_off">클라우드 백업이 꺼져 있습니다.</string>
++    <string name="backup_recent">최근 백업 이후 5분이 지나지 않아 자동 백업을 건너뛰었습니다.</string>
++    <string name="backup_busy">이미 클라우드 백업이 진행 중입니다.</string>
++    <string name="backup_begin">백업 시작: Google 계정 인증 확인 중…</string>
++    <string name="backup_no_auth">백업 실패: Firebase 사용자 인증 정보를 확인할 수 없습니다.</string>
++    <string name="backup_auth_error">백업 실패: Firebase 인증 오류 - %1$s</string>
++    <string name="backup_error">백업 실패: %1$s</string>
++    <string name="backup_bad_uid">백업 실패: 계정 식별자가 비어 있습니다.</string>
++    <string name="backup_lookup">기존 클라우드 기록 확인 중…</string>
++    <string name="backup_merge">기존 기록 %1$d개 확인. 휴대폰 기록과 병합 중…</string>
++    <string name="backup_delta">전체 지도 기록 %1$d개 중 새 기록 %2$d개만 클라우드에 추가 중…</string>
++    <string name="backup_process_error">백업 실패: 기록 처리 오류 - %1$s</string>
++    <string name="backup_read_error">백업 실패: 클라우드 기록 조회 오류 - %1$s</string>
++    <string name="backup_no_account">아직 연결된 계정이 없습니다.</string>
++    <string name="backup_no_history">아직 완료된 클라우드 백업 기록이 없습니다.</string>
++    <string name="backup_last_error">마지막 백업 시각을 확인하지 못했습니다.</string>
++    <string name="delete_not_signed_in">로그인된 계정을 찾을 수 없습니다.</string>
++    <string name="delete_unknown">원인을 확인할 수 없습니다.</string>
++    <string name="delete_unknown_error">알 수 없는 오류</string>
++    <string name="delete_anonymous_recent">클라우드 백업은 삭제됐지만 익명 계정 삭제에 최근 인증이 필요합니다. 익명 계정은 Google 재인증을 할 수 없으므로 %1$s로 계정 삭제를 요청해 주세요. 상세: %2$s</string>
++    <string name="delete_recent">클라우드 백업은 삭제됐지만 계정 삭제에 최근 인증이 필요합니다. 다시 로그인한 뒤 삭제를 재시도해 주세요. 상세: %1$s</string>
++    <string name="delete_auth_error">클라우드 백업은 삭제됐지만 Firebase 계정 삭제가 실패했습니다. 네트워크 연결과 로그인 상태를 확인한 뒤 재시도하거나 %1$s로 삭제를 요청해 주세요. 상세: %2$s</string>
++    <string name="backup_time_error">지도 기록 저장은 완료됐지만 백업 시각 기록에 실패했습니다: %1$s</string>
++    <string name="backup_synced">백업 완료: 전체 지도 기록 %1$d개가 이미 동기화되어 있습니다. 백업 시각을 갱신했습니다.</string>
++    <string name="backup_success">백업 완료: 전체 %1$d개 중 신규 %2$d개 저장. 클라우드 %3$d개 중 %4$d개 복원.</string>
++    <string name="backup_write_error">백업 실패: 클라우드 저장 오류 - %1$s</string>
++    <string name="backup_last">마지막 정상 백업: %1$s</string>
++    <string name="delete_chunks_error">클라우드 백업 삭제가 완료되지 않아 계정은 삭제하지 않았습니다. 다시 시도해 주세요. 상세: %1$s</string>
++    <string name="delete_process_error">클라우드 백업 삭제 처리 중 오류가 발생해 계정은 삭제하지 않았습니다. 상세: %1$s</string>
++    <string name="delete_query_error">클라우드 백업을 확인하지 못해 계정은 삭제하지 않았습니다. 네트워크 연결 후 다시 시도해 주세요. 상세: %1$s</string>
++</resources>
+\ No newline at end of file
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index d1aaf82..976435e 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -1,4 +1,4 @@
+-<?xml version="1.0" encoding="utf-8"?>
++<?xml version='1.0' encoding='utf-8'?>
+ <resources>
+     <string name="app_name">MY EARTH</string>
+     <string name="header_title">MY EARTH</string>
+@@ -11,13 +11,13 @@
+     <string name="privacy_policy">Privacy policy</string>
+     <string name="language">Language</string>
+     <string name="location_disclosure_title">Location data use</string>
+-    <string name="location_disclosure_body">When you start automatic recording, GPS location is used to show your position and record the areas around your route on the map. Location and footstep records are stored in this app on your device. Tracking continues while you use another screen until you stop it, and an Android foreground-service notification is shown. On Android 13 and later, if notification permission is denied, the service may appear in the system task manager instead of the notification shade. Map-area requests may be sent to the map tile provider to display the map. Account synchronization is not available in this version.</string>
++    <string name="location_disclosure_body">MY EARTH processes GPS latitude, longitude, accuracy and measurement time only when you explicitly start recording, to show your position and reveal the map along your route.\n\nRecording continues while the screen is off or another app is open until you stop it, using an Android foreground service with a recording notification.\n\nRaw GPS coordinates and chronological routes are stored on this device. Only if you separately consent to cloud backup are revealed 5 m map cell IDs stored in Firebase. Raw GPS and routes are not uploaded. Map-area requests may be sent to the map tile provider.\n\nWithout consent, no location permission is requested and recording does not start.</string>
+     <string name="cancel">Cancel</string>
+     <string name="agree_start">Agree and start</string>
+     <string name="tracking_requested">● Exploration start requested · waiting for GPS</string>
+     <string name="tracking_failed">Could not start exploration. Check location permission and device settings.</string>
+     <string name="permission_required_title">Precise location permission required</string>
+-    <string name="permission_required_body">Precise location is required to reveal the exploration map at approximately 10-meter accuracy. Allow Precise location in app settings, then try again.</string>
++    <string name="permission_required_body">Precise location is required to reveal the map around your route (12 m radius). Allow precise location in app settings, then try again.</string>
+     <string name="open_app_settings">Open app settings</string>
+     <string name="close">Close</string>
+     <string name="current_location_unavailable">Could not determine your current location. Start automatic recording and try again.</string>
+@@ -41,9 +41,9 @@
+     <string name="nickname_change_title">Change nickname</string>
+     <string name="nickname_message">This is the name that represents me in MY EARTH. Enter 2–12 characters.</string>
+     <string name="save">Save</string>
+-    <string name="nickname_invalid">Use 2–12 Korean or English letters, numbers, or underscores.</string>
++    <string name="nickname_invalid">Use 2–12 letters, numbers, or underscores.</string>
+     <string name="privacy_title">MY EARTH Privacy Notice</string>
+-    <string name="privacy_body">MY EARTH Privacy Policy (0.10.52)\nOperator and inquiries: MY EARTH · headjin486@gmail.com\n\n1. Data and purpose\nWhen you start recording, GPS latitude, longitude, accuracy and time are processed to show your position, reveal visited map areas and calculate recording statistics. Firebase Authentication supports anonymous IDs and optional Google account linking and recovery.\n\n2. Location recording\nYou start recording yourself and can stop in the app or notification. The foreground service records while the screen is off or another app is open. Optional reboot auto-resume collects location even when the app is closed or not in use, only if you separately consent, allow precise and background location and notifications, and recording was active before reboot. Disable auto-resume, stop recording or revoke permissions at any time.\n\n3. Storage and retention\nRaw GPS coordinates, timestamps and routes stay in app-private SQLite and are not sent to the cloud map backup. Clearing app data or uninstalling deletes local records. Android automatic backup is disabled. Only unlocked 5 m map cell IDs are stored in Firebase Cloud Firestore\'s Seoul region by UID, when you link Google and separately opt in to backup. Disabling backup does not delete existing cloud data; it is retained until you request deletion.\n\n4. External services\nFirebase Authentication: authentication and account linking. Cloud Firestore: optional cell backup. OpenStreetMap-based tile provider: IP address, requested tile areas and access times may be processed for map display. Location is not collected for advertising or analytics.\n\n5. Your choices\nRevoke permissions in Android settings; stop recording or disable auto-resume and backup in the app. You may request deletion of your account and cloud data. Local history and cloud backups are separate.\n\n6. Contact\nheadjin486@gmail.com</string>
++    <string name="privacy_body">MY EARTH Privacy Policy (0.10.56)\nOperator and inquiries: MY EARTH · headjin486@gmail.com\n\n1. Data and purpose\nWhen you start recording, GPS latitude, longitude, accuracy and time are processed to show your position, reveal visited map areas and calculate recording statistics. Firebase Authentication supports anonymous IDs and optional Google account linking and recovery.\n\n2. Location recording\nYou start recording yourself and can stop in the app or notification. The foreground service records while the screen is off or another app is open. Optional reboot auto-resume collects location even when the app is closed or not in use, only if you separately consent, allow precise and background location and notifications, and recording was active before reboot. Disable auto-resume, stop recording or revoke permissions at any time.\n\n3. Storage and retention\nRaw GPS coordinates, timestamps and routes stay in app-private SQLite and are not sent to the cloud map backup. Clearing app data or uninstalling deletes local records. Android automatic backup is disabled. Only unlocked 5 m map cell IDs are stored in Firebase Cloud Firestore\'s Seoul region by UID, when you separately opt in to backup. New backup setup requires Google linking; older anonymous backups remain tied to their existing UID until linked. Disabling backup does not delete existing cloud data; it is retained until you request deletion.\n\n4. External services\nFirebase Authentication: authentication and account linking. Cloud Firestore: optional cell backup. OpenStreetMap-based tile provider: IP address, requested tile areas and access times may be processed for map display. Location is not collected for advertising or analytics.\n\n5. Your choices\nRevoke permissions in Android settings; stop recording or disable auto-resume and backup in the app. You may request deletion of your account and cloud data. Local history and cloud backups are separate.\n\n6. Contact\nheadjin486@gmail.com</string>
+     <string name="brand_tagline">YOUR FOOTSTEPS. YOUR WORLD.</string>\n    <string name="dashboard_menu">App menu</string>
+     <string name="dashboard_footsteps">👣 My footsteps</string>
+     <string name="dashboard_earth_percent">Earth map share: %1$s</string>
+@@ -51,7 +51,6 @@
+     <string name="dashboard_recording">● Recording</string>
+     <string name="dashboard_starting">● Starting…</string>
+     <string name="dashboard_stopped">● Stopped</string>
+-
+     <string name="resume_title">Resume recording after reboot</string>
+     <string name="resume_off">Status: off</string>
+     <string name="resume_needs_location">Status: precise and always-allow location permissions are needed</string>
+@@ -67,7 +66,6 @@
+     <string name="resume_paused">● Recording needs resuming</string>
+     <string name="resume_reminder_title">MY EARTH recording is paused</string>
+     <string name="resume_reminder_body">Open the app to restart recording and check location and notification permissions.</string>
+-
+     <string name="setup_brand">GET STARTED</string>
+     <string name="setup_title">Make the world your own map.</string>
+     <string name="setup_intro">Set up once, then focus on your footsteps.</string>
+@@ -96,7 +94,6 @@
+     <string name="setup_backup_consent_body">Connecting Google alone does not start backup. If you agree, only revealed map cell IDs are stored in the cloud. Raw GPS coordinates and chronological routes are not uploaded. Existing cloud map cells are merged with local map cells.</string>
+     <string name="setup_backup_decline">Keep account only</string>
+     <string name="setup_backup_accept">Agree and enable backup</string>
+-
+     <string name="timeline_title">My footsteps</string>
+     <string name="timeline_back">Back</string>
+     <string name="timeline_previous_month">Previous month</string>
+@@ -111,11 +108,115 @@
+     <string name="timeline_future">Future date</string>
+     <string name="timeline_failed">Could not load records. Please try another date.</string>
+     <string name="timeline_history_note">Dates use your device time zone. Each accepted movement segment belongs to its ending fix. Area is shown only when every reveal contribution is known; earlier versions did not record these dates. Cloud map backup does not restore chronological routes.</string>
+-    <string-array name="timeline_weekdays"><item>Sun</item><item>Mon</item><item>Tue</item><item>Wed</item><item>Thu</item><item>Fri</item><item>Sat</item></string-array>
++    <string-array name="timeline_weekdays">
++        <item>Sun</item>
++        <item>Mon</item>
++        <item>Tue</item>
++        <item>Wed</item>
++        <item>Thu</item>
++        <item>Fri</item>
++        <item>Sat</item>
++    </string-array>
+     <string name="timeline_attribution_link">OpenStreetMap contributors · ODbL — open map licence</string>
+     <string name="timeline_zoom_in">Zoom in</string>
+     <string name="timeline_zoom_out">Zoom out</string>
+     <string name="timeline_history_summary">Device time zone · — = unavailable</string>
+     <string name="timeline_history_info">About timeline records</string>
+     <string name="timeline_dash_note">A dash (—) means the daily value cannot be determined from local records. A displayed zero means the measured value is zero. Earlier records may include distance but not exact daily reveal area.</string>
+-</resources>
++    <string name="language_japanese">日本語</string>
++    <string name="menu_profile">My profile</string>
++    <string name="menu_account">Account and backup</string>
++    <string name="menu_location">Location and recording</string>
++    <string name="menu_version">App version %1$s</string>
++    <string name="account_short">☁ Account</string>
++    <string name="setting_on">ON</string>
++    <string name="setting_off">OFF</string>
++    <string name="account_connected">Google account connected</string>
++    <string name="account_connect">Connect Google account</string>
++    <string name="account_unconnected">Google account: not connected</string>
++    <string name="account_anonymous">Google account: device-only anonymous account</string>
++    <string name="account_email">Google account: %1$s</string>
++    <string name="backup_enabled">Cloud backup: ON</string>
++    <string name="backup_disabled">Cloud backup: OFF</string>
++    <string name="backup_now">Back up now</string>
++    <string name="backup_off">Turn off backup</string>
++    <string name="backup_off_note">Automatic backup stops. Existing cloud data and records on this device remain.</string>
++    <string name="backup_connect_first">Connect Google first so you can recover your map on another device. Backup starts only if you separately agree.</string>
++    <string name="account_restore">Restore from existing Google account</string>
++    <string name="account_restore_note">Sign in to the Google account used for backup. If you agree to backup, its revealed cells and this device’s revealed cells will be merged. Daily routes, GPS history and timestamps cannot be restored.</string>
++    <string name="account_management">Manage account</string>
++    <string name="account_status">Account and backup status</string>
++    <string name="account_delete">Delete account and cloud data</string>
++    <string name="backup_checking">Checking last successful backup…</string>
++    <string name="backup_scope">Backup includes revealed 5 m map cells only. GPS coordinates, timestamps, daily routes and timeline history are not backed up or restored.</string>
++    <string name="resume_recommended">ON recommended · not enabled yet</string>
++    <string name="compass_north">Reset map to north</string>
++    <string name="delete_warning">This permanently deletes the MY EARTH Firebase account and all its cloud backups. They cannot be recovered. GPS and map records on this device are retained.</string>
++    <string name="delete_title">Delete account and cloud data?</string>
++    <string name="delete_permanent">Delete permanently</string>
++    <string name="diag_unknown">Unavailable</string>
++    <string name="diag_none">None</string>
++    <string name="diag_na">Not applicable</string>
++    <string name="diag_signing_history">Current signature SHA-1:\n%1$s\nSignature history SHA-1:\n%2$s</string>
++    <string name="diag_signing">Current signature SHA-1:\n%1$s</string>
++    <string name="diag_sign_fail">Could not inspect app signature</string>
++    <string name="diag_version">App version: %1$s</string>
++    <string name="diag_package">Package: %1$s</string>
++    <string name="diag_installer">Installer: %1$s</string>
++    <string name="diag_project">Firebase project: %1$s</string>
++    <string name="login_failure">Google sign-in failed</string>
++    <string name="login_diagnostics_body">Could not connect Google.\nTry again. If the problem continues, copy the diagnostics and contact support. Existing records are unchanged. (Error 10)</string>
++    <string name="login_copy">Copy diagnostics</string>
++    <string name="login_clip">MY EARTH sign-in diagnostics</string>
++    <string name="login_copied">Diagnostics copied.</string>
++    <string name="login_config">Google sign-in is not configured. Contact support.</string>
++    <string name="login_detail">Google sign-in failed: %1$s</string>
++    <string name="login_token">Could not obtain a Google authentication token. Check sign-in configuration.</string>
++    <string name="login_expired">Session expired. Sign in again.</string>
++    <string name="login_reauth">Reauthentication failed: %1$s</string>
++    <string name="login_done">Google sign-in complete. Choose whether to enable backup.</string>
++    <string name="login_restore_failure">Restore sign-in failed: %1$s</string>
++    <string name="login_already">Google account is already connected.</string>
++    <string name="login_linked">This account is now linked to Google.</string>
++    <string name="login_link_failure_restore">Account linking failed: %1$s. If this account is already in use, choose Restore from existing Google account.</string>
++    <string name="login_anon_failure">Could not prepare anonymous account.</string>
++    <string name="login_link_failure">Account linking failed: %1$s</string>
++    <string name="login_anon_create">Anonymous account creation failed: %1$s</string>
++    <string name="login_code">Google sign-in error: %1$d</string>
++    <string name="login_process">Sign-in error: %1$s</string>
++    <string name="delete_no_account">There is no MY EARTH account to delete.</string>
++    <string name="delete_reauth_config">Google reauthentication is not configured. Request deletion via support email.</string>
++    <string name="delete_done">Firebase account and cloud backup deleted. Local GPS records are retained.</string>
++    <string name="delete_contact">Request deletion via support email.</string>
++    <string name="delete_failed">Could not complete account deletion. Automatic cloud backup has stopped: %1$s</string>
++    <string name="backup_is_off">Cloud backup is off.</string>
++    <string name="backup_recent">Automatic backup skipped because it ran recently.</string>
++    <string name="backup_busy">Backup is already in progress.</string>
++    <string name="backup_begin">Starting backup: checking authentication…</string>
++    <string name="backup_no_auth">Backup failed: user authentication unavailable.</string>
++    <string name="backup_auth_error">Backup failed: Firebase authentication error – %1$s</string>
++    <string name="backup_error">Backup failed: %1$s</string>
++    <string name="backup_bad_uid">Backup failed: account identifier missing.</string>
++    <string name="backup_lookup">Checking existing cloud map…</string>
++    <string name="backup_merge">Found %1$d cloud cells. Merging with device map…</string>
++    <string name="backup_delta">Adding %2$d new cells out of %1$d total to cloud…</string>
++    <string name="backup_process_error">Backup failed: data processing error – %1$s</string>
++    <string name="backup_read_error">Backup failed: cloud read error – %1$s</string>
++    <string name="backup_no_account">No account connected yet.</string>
++    <string name="backup_no_history">No completed cloud backup yet.</string>
++    <string name="backup_last_error">Could not check the last backup time.</string>
++    <string name="delete_not_signed_in">No signed-in account found.</string>
++    <string name="delete_unknown">Cause unknown.</string>
++    <string name="delete_unknown_error">Unknown error</string>
++    <string name="delete_anonymous_recent">Cloud backup was deleted, but deleting the anonymous account requires recent authentication. Request deletion at %1$s. Details: %2$s</string>
++    <string name="delete_recent">Cloud backup was deleted, but deleting the account requires recent authentication. Sign in again and retry. Details: %1$s</string>
++    <string name="delete_auth_error">Cloud backup was deleted, but Firebase account deletion failed. Check your network and sign-in status, or request deletion at %1$s. Details: %2$s</string>
++    <string name="backup_time_error">Map saved, but recording the backup time failed: %1$s</string>
++    <string name="backup_synced">Backup complete: all %1$d cells are synchronized. Backup time updated.</string>
++    <string name="backup_success">Backup complete: %2$d of %1$d local cells added; %4$d of %3$d cloud cells restored.</string>
++    <string name="backup_write_error">Backup failed: cloud write error – %1$s</string>
++    <string name="backup_last">Last successful backup: %1$s</string>
++    <string name="delete_chunks_error">The cloud backup could not be deleted, so the account was not deleted. Retry. Details: %1$s</string>
++    <string name="delete_process_error">Cloud backup deletion failed; the account was not deleted. Details: %1$s</string>
++    <string name="delete_query_error">Could not check cloud backup; account not deleted. Reconnect and retry. Details: %1$s</string>
++</resources>
+\ No newline at end of file
+diff --git a/scripts/verify-play-release-policy.py b/scripts/verify-play-release-policy.py
+index 0a38035..48e16ba 100644
+--- a/scripts/verify-play-release-policy.py
++++ b/scripts/verify-play-release-policy.py
+@@ -6,50 +6,33 @@ manager = Path("app/src/main/java/com/earthunlock/app/FirebaseBackupManager.kt")
+ gradle = Path("app/build.gradle.kts").read_text(encoding="utf-8")
+ manifest = Path("app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
+ 
+-menu = re.search(r"setItems\(arrayOf\((.*?)\)\)\s*\{\s*[^,]+,\s*which\s*->", activity, re.S)
+-assert menu, "Account menu array not found"
+-entries = re.findall(r'"([^"]+)"', menu.group(1))
+-assert entries == [
+-    "클라우드 백업 설정 / 지금 백업",
+-    "Google 계정 연결 / 기기 변경 복원",
+-    "계정 및 백업 상태 확인",
+-    "계정 및 클라우드 데이터 삭제",
+-], f"Unexpected account menu entries/order: {entries}"
+-assert "if (which == 0)" in activity
+-assert "else if (which == 1)" in activity
+-assert "else if (which == 2)" in activity and "else if (which == 3)" in activity
+-menu_start = activity.index('setItems(arrayOf("클라우드 백업 설정 / 지금 백업"')
+-menu_end = activity.index('.setNegativeButton("닫기", null)', menu_start)
+-menu = activity[menu_start:menu_end]
+-assert ")) { menuDialog, which ->" in menu
+-assert "menuDialog.dismiss()" in menu
+-assert "panel.postDelayed({" in menu
+-assert "}, 120L)" in menu
+-
+-cloud_action_start = menu.index("if (which == 0) {")
+-cloud_action_end = menu.index("} else if (which == 1) {", cloud_action_start)
+-cloud_action = menu[cloud_action_start:cloud_action_end]
+-assert "} else {" in cloud_action
+-assert "} else if (which == 1) {" not in cloud_action
+- 
++menu = activity[activity.index("private fun showDashboardMenu("):activity.index("private fun showLocationSettings()")]
++for item in ("menu_profile", "menu_account", "menu_location", "language", "privacy_policy", "menu_version"):
++    assert "R.string." + item in menu
++assert "showAccountAndBackup()" in menu and "showLanguageDialog(firstLaunch = false)" in menu
++account = activity[activity.index("private fun showAccountAndBackup()"):activity.index("private fun styleActionButton(")]
++assert account.index("R.string.account_connect") < account.index("R.string.backup_enabled") < account.index("R.string.backup_now") < account.index("R.string.account_restore") < account.index("R.string.account_management")
++assert "if (googleConnected()) confirmCloudBackupOptIn()" in account
++assert "R.string.account_delete) to { confirmAccountDeletion() }" in account
++assert "FirebaseBackupManager.setEnabled(this, true)" not in account
++assert "options[which].second()" in activity and "dialog.dismiss()" in activity
+ assert "accountToolsColumn.addView(timelineButton" in activity
+ assert "TimelineActivity::class.java" in activity
+ assert "BadgeManager" not in activity
+ assert 'android:name=".TimelineActivity" android:exported="false"' in manifest
+ assert "BadgeManager" not in Path("app/src/main/java/com/earthunlock/app/LocationTrackingService.kt").read_text(encoding="utf-8")
+ 
+-assert activity.count("which == 3") == 1
+ 
+ assert "private fun confirmAccountDeletion()" in activity
+ assert "private fun performAccountDeletion()" in activity
+ assert "fun deleteAccountAndCloudData" in manager
+ assert manager.index("Tasks.whenAll(batches)") < manager.index("user.delete()")
+ assert "FirebaseAuthRecentLoginRequiredException" in manager
+-assert "클라우드 백업은 삭제됐지만" in manager
+-assert "클라우드 백업 삭제가 완료되지 않아 계정은 삭제하지 않았습니다" in manager
++assert "R.string.delete_recent" in manager and "R.string.delete_anonymous_recent" in manager
++assert "R.string.delete_chunks_error" in manager
+ assert "headjin486@gmail.com" in manager
+ assert "FirebaseBackupManager.setEnabled(this@MainActivity, false)" in activity
+-assert "클라우드 자동 백업은 중지했습니다" in activity
++assert "R.string.delete_failed" in activity
+ # Explicit cloud-backup consent must remain separate from Google account linking.
+ consent_start = activity.index("private fun confirmCloudBackupOptIn()")
+ consent_end = activity.index("private fun startGoogleRecoveryFlow(", consent_start)
+@@ -70,8 +53,8 @@ assert restore.index("FirebaseBackupManager.setEnabled(this, false)") < restore.
+ 
+ 
+ assert 'collection("exploration_backups").document(user.uid).collection("chunks")' in manager
+-assert 'versionCode = 108' in gradle
+-assert 'versionName = "0.10.55"' in gradle
++assert 'versionCode = 109' in gradle
++assert 'versionName = "0.10.56"' in gradle
+ assert 'isMinifyEnabled = true' in gradle
+ assert 'isShrinkResources = true' in gradle
+ assert 'proguard-android-optimize.txt' in gradle
+@@ -95,8 +78,8 @@ assert '앱이 닫혀 있거나 사용 중이 아닐 때에도 위치 데이터'
+ assert '동의하지 않아도 기존 수동 기록' in strings
+ assert 'recordAndRevealNewSegment' in service
+ 
+-assert "MY EARTH는 사용자가 자동 탐험을 직접 시작한 경우에만 위치 데이터를 처리합니다." in activity
+-assert "사용자가 탐험을 중지할 때까지 Android 포그라운드 서비스로 위치 기록이 계속됩니다." in activity
++assert ".setMessage(R.string.location_disclosure_body)" in activity
++assert "Android 포그라운드 서비스로 위치 기록이 계속되며" in strings
+ assert "앱이 닫혀 있거나 사용 중이 아닐 때에도" not in activity
+ 
+ # New onboarding must never start location tracking or enable backup without consent.
+@@ -105,8 +88,8 @@ assert "startLocationTrackingService()" not in setup
+ assert "FirebaseBackupManager.setEnabled" not in setup
+ assert "RecordingResume.setEnabled" not in setup
+ assert "FirstRunSetup.complete(this)" in setup
+-assert "showRecordingResumeSettings()" in setup
++assert "showRecordingResumeSettings(recommended = true)" in setup
+ assert "confirmCloudBackupOptIn()" in setup
+ assert "location_disclosure_accepted_v1" in setup
+ assert "setupLocationRequestCode" in setup
+-print("MY EARTH release policy checks passed: four account menu entries, deletion index, deletion order, version, and manifest.")
++print("MY EARTH release policy checks passed: localized menus, explicit consent, deletion order, version, and manifest.")
+diff --git a/scripts/verify-timeline.py b/scripts/verify-timeline.py
+index baf035c..02f71e3 100644
+--- a/scripts/verify-timeline.py
++++ b/scripts/verify-timeline.py
+@@ -16,11 +16,14 @@ assert 'BadgeManager' not in activity and 'BadgeManager' not in service
+ assert 'store.recordAndReveal(point, 12.0)' in service
+ assert 'store.recordAndRevealNewSegment(point, 12.0)' in service
+ assert 'FirebaseBackupManager' not in timeline and 'LocationTrackingService' not in timeline
+-for folder in ('values','values-ko'):
++for folder in ('values','values-ko','values-ja'):
+     root=ET.parse(base / 'res' / folder / 'strings.xml').getroot()
+     names=[e.attrib.get('name') for e in root]
+     assert len(names)==len(set(names))
+     assert len(root.find("string-array[@name='timeline_weekdays']"))==7
+     for name in ('timeline_title','timeline_no_record','timeline_history_note'):
+         assert root.find(f"string[@name='{name}']") is not None
++assert 'timeline_history_summary' not in timeline
++assert 'header.addView(info' in timeline
++assert 'coerceIn(254, 288)' in timeline
+ print("Timeline static checks passed: v7 additive migration, badge removal, localized calendar, existing GPS and backup actions retained.")
+diff --git a/scripts/verify-v1056.py b/scripts/verify-v1056.py
+new file mode 100644
+index 0000000..5d40e70
+--- /dev/null
++++ b/scripts/verify-v1056.py
+@@ -0,0 +1,28 @@
++from pathlib import Path
++import re, xml.etree.ElementTree as ET
++base=Path("app/src/main")
++src=base/"java/com/earthunlock/app"
++def strings(folder):
++    root=ET.parse(base/"res"/folder/"strings.xml").getroot()
++    keys=[e.attrib["name"] for e in root]
++    assert len(keys)==len(set(keys))
++    return {e.attrib["name"]: e.text for e in root if e.tag=="string"}
++en,ko,ja=[strings(f) for f in ("values","values-ko","values-ja")]
++assert en.keys()==ko.keys()==ja.keys()
++def formats(s):
++    return sorted(re.findall(r"%\d+\$[sd]",s))
++for key in en:
++    assert formats(en[key])==formats(ko[key])==formats(ja[key]),key
++    for loc in (en,ko,ja):
++        assert not re.search(r"\$\{|(?<!%)\b\d+%\d+\$[sd]",loc[key]),key
++for f in src.glob("*.kt"):
++    assert not re.search("[가-힣]",f.read_text()),f"Hardcoded Korean UI in {f.name}"
++main=(src/"MainActivity.kt").read_text()
++locale=(src/"AppLocale.kt").read_text()
++assert 'const val JAPANESE = "ja"' in locale and 'JAPANESE -> Locale.forLanguageTag(JAPANESE)' in locale
++assert "AppLocale.JAPANESE" in main and "R.string.language_japanese" in main
++assert "AppLocale.wrap(newBase)" in (src/"PrivacyPolicyActivity.kt").read_text()
++assert "R.string.resume_recommended" in (src/"FirstRunSetupPanel.kt").read_text()
++assert "R.string.resume_recommended" in main
++assert 'getBoolean(ENABLED, false)' in (src/"RecordingResume.kt").read_text()
++print(f"PASS: complete localization key and format parity ({len(en)} strings × 3 languages), explicit auto-resume opt-in, menu paths.")

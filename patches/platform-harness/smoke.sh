@@ -123,7 +123,8 @@ run_platform_test() {
 }
 test -s previous-1053/app-release.apk
 test -s previous-1054/app-release.apk
-test -s candidate-1055/app-release.apk
+test -s previous-1055/app-release.apk
+test -s candidate-1056/app-release.apk
 test -s platform-test.apk
 adb install previous-1053/app-release.apk
 launch_check old-1053
@@ -145,25 +146,40 @@ launch_check upgrade-1054-baseline
 ui_find text SmokeTest check
 run_platform_test verify
 run_platform_test snapshot1054
-adb install -r candidate-1055/app-release.apk
-launch_check upgrade-1055
-ui_find text SmokeTest check
+adb install -r previous-1055/app-release.apk
+launch_check upgrade-1055-baseline
 run_platform_test verifyPolish
-launch_check upgrade-1055-post-storage
+adb install -r candidate-1056/app-release.apk
+launch_check upgrade-1056
+run_platform_test verifyPolish
+launch_check upgrade-1056-post-storage
 ui_find text SmokeTest check
-ui_find text "백업 · 계정" tap
-ui_find text "Google 계정 연결 / 기기 변경 복원" check
-ui_find text "계정 및 클라우드 데이터 삭제" check
-ui_find text "계정 및 백업 상태 확인" tap
-ui_find text "Google 계정:" check
+ui_find content-desc "App menu" tap
+ui_find text "My profile" check
+ui_find text "Account and backup" check
+ui_find text "Location and recording" check
+ui_find text "Language" check
+ui_find text "Privacy policy" check
+ui_find text "App version 0.10.56" check
+ui_find text "Account and backup" tap
+ui_find text "Connect Google account" check
+ui_find text "Cloud backup: OFF" tap
+ui_find text "Google account: not connected" check
+ui_find text "timeline history are not backed up" check
 adb shell input keyevent 4
-sleep 2
-ui_find text "백업 · 계정" tap
-ui_find text "Google 계정 연결 / 기기 변경 복원" tap
-ui_find text "Google 계정으로 기록 보호" check
-ui_find text "현재 기록을 Google에 연결" tap
+ui_find content-desc "Account and backup" tap
+ui_find text "Manage account" tap
+ui_find text "Delete account and cloud data" check
+adb shell input keyevent 4
+ui_find content-desc "Account and backup" tap
+ui_find text "Restore from existing Google account" tap
+ui_find text "Daily routes" check
+adb shell input keyevent 4
+# Check actual Google chooser intent, without using any real account.
+ui_find content-desc "Account and backup" tap
+ui_find text "Connect Google account" tap
 sleep 4
-check_running google-sign-in-intent-1052
+check_running google-sign-in-intent-1056
 adb shell input keyevent 4
 sleep 2
 adb shell am start -W -n "$ACT"
@@ -176,7 +192,7 @@ ui_find text "Newly revealed area" check
 ui_find content-desc "OpenStreetMap contributors" check
 ui_find content-desc "Zoom in" check
 ui_find content-desc "Zoom out" check
-adb exec-out screencap -p > timeline-1055.png
+adb exec-out screencap -p > timeline-1056.png
 ui_find content-desc "Zoom in" tap
 ui_find content-desc "Zoom out" tap
 ui_find content-desc "About timeline records" tap
@@ -189,24 +205,53 @@ ui_find text "Monthly total" check
 adb shell input keyevent 4
 sleep 2
 ui_find text SmokeTest check
-# Check the actual user's language as well, in the isolated test installation.
-run_platform_test previewKo
-launch_check timeline-ko-1055
+# Switch in the real overflow menu; check Japanese settings, timeline and privacy.
+ui_find content-desc "App menu" tap
+ui_find text "Language" tap
+ui_find text "日本語" tap
+sleep 3
+ui_find text "記録開始" check
+ui_find content-desc "アプリメニュー" tap
+ui_find text "マイプロフィール" check
+ui_find text "アプリバージョン 0.10.56" check
+adb exec-out screencap -p > settings-1056-ja.png
+ui_find text "アカウントとバックアップ" tap
+ui_find text "クラウドバックアップ：オフ" check
+ui_find text "既存の Google アカウントから復元" check
+adb exec-out screencap -p > account-1056-ja.png
+adb shell input keyevent 4
+ui_find content-desc "私の足あと" tap
+ui_find text "月間合計" check
+ui_find content-desc "OpenStreetMap contributors" check
+adb exec-out screencap -p > timeline-1056-ja.png
+ui_find content-desc "記録について" tap
+ui_find text "端末内の記録" check
+adb shell input keyevent 4
+adb shell input keyevent 4
+ui_find content-desc "アプリメニュー" tap
+ui_find text "プライバシーポリシー" tap
+ui_find text "MY EARTH プライバシーポリシー（0.10.56）" check
+adb shell input keyevent 4
+ui_find content-desc "アプリメニュー" tap
+ui_find text "言語設定" tap
+ui_find text "한국어" tap
+sleep 3
 ui_find content-desc "나의 발자취" tap
 ui_find text "월간 누적" check
 ui_find text "신규 공개 면적" check
 ui_find content-desc "OpenStreetMap contributors" check
-ui_find content-desc "지도 확대" check
-ui_find content-desc "지도 축소" check
-adb exec-out screencap -p > timeline-1055-ko.png
+adb exec-out screencap -p > timeline-1056-ko.png
 ui_find content-desc "기록 기준 안내" tap
 ui_find text "해당 수치를 확인할 수 없다는 뜻" check
 adb shell input keyevent 4
 adb shell input keyevent 4
-run_platform_test previewEn
+ui_find content-desc "앱 메뉴" tap
+ui_find text "언어 설정" tap
+ui_find text "English" tap
+sleep 3
 run_platform_test verifyPolish
 adb uninstall com.earthunlock.releaseharness
-launch_check timeline-english-restored-1055
+launch_check timeline-english-restored-1056
 ui_find text SmokeTest check
 # Pan repeatedly inside the map (relative to actual emulator screen).
 read -r width height < <(adb shell wm size | tail -1 | sed -E 's/.* ([0-9]+)x([0-9]+).*/\1 \2/' | tr -d '\r')
@@ -229,6 +274,7 @@ adb shell pm grant "$PKG" android.permission.ACCESS_BACKGROUND_LOCATION
 adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS
 # Grant actual permissions in the test emulator, then give separate consent through real UI.
 ui_find content-desc "App menu" tap
+ui_find text "Location and recording" tap
 ui_find text "Resume recording after reboot" tap
 ui_find text "Status: enabled." check
 ui_find text "Open settings" tap
@@ -236,7 +282,7 @@ ui_find text "In app info" check
 adb shell input keyevent 4
 sleep 2
 ui_find text "Start recording" tap
-ui_find text "내용을 확인했고 동의합니다" tap
+ui_find text "Agree and start" tap
 ui_find text "Stop recording" check
 adb emu geo fix 128.36 36.14
 sleep 7
@@ -300,10 +346,11 @@ new_user() {
   ui_find text "Open my map" check
 }
 adb uninstall "$PKG"
-adb install candidate-1055/app-release.apk
+adb install candidate-1056/app-release.apk
 launch_check fresh-1053
 new_user
 ui_find text "0 of 4 ready" check
+ui_find text "ON recommended" check
 ui_find text "Open my map" tap
 ui_find text "Start recording" check
 if foreground_running; then echo "FAIL: skipped onboarding started recording"; exit 1; fi
@@ -351,7 +398,7 @@ sleep 2
 adb shell input keyevent 3
 adb shell am start -W -n "$ACT"
 ui_find text "2 of 4 ready" check
-adb exec-out screencap -p > onboarding-1053.png
+adb exec-out screencap -p > onboarding-1056.png
 ui_find text "Open my map" tap
 ui_find text "Start recording" check
 if foreground_running; then echo "FAIL: setup started recording"; exit 1; fi
@@ -366,4 +413,27 @@ foreground_running
 ui_find text "Stop recording" tap
 ui_find text "Start recording" check
 echo "PASS: actual location recording starts only upon explicit user action after onboarding"
-echo "All 0.10.55 timeline, direct upgrade, storage preservation, reboot, onboarding, permission and recording checks passed."
+# Japanese fresh install: select Japanese first, deny location, then skip.
+adb shell pm clear "$PKG"
+launch_check fresh-ja-1056
+ui_find text "日本語" tap
+sleep 2
+ui_find class android.widget.EditText tap
+adb shell input text NewUser
+ui_find text "保存" tap
+ui_find text "世界をあなただけの地図に。" check
+ui_find text "オンを推奨" check
+adb exec-out screencap -p > onboarding-1056-ja.png
+ui_find content-desc "位置情報の権限 · 設定" tap
+ui_find text "同意して位置情報を許可" tap
+# System permission UI follows emulator language, not the app preference.
+ui_find text "Don’t allow" tap || ui_find text "Don't allow" tap
+ui_find text "正確な位置情報が必要です" check || ui_find text "位置情報の権限" check
+adb shell input keyevent 4
+ui_find text "地図を開く" tap
+ui_find text "記録開始" check
+if foreground_running; then echo "FAIL: denied permission started recording"; exit 1; fi
+adb install platform-test.apk
+run_platform_test verifyDenied
+adb uninstall com.earthunlock.releaseharness
+echo "All 0.10.56 upgrade, localization, storage, reboot, onboarding and permission checks passed."
