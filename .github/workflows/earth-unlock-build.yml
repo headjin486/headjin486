@@ -2,7 +2,7 @@ name: MY EARTH Android Build
 
 on:
   push:
-    branches: [my-earth-v1053-first-run-setup]
+    branches: [my-earth-v1054-timeline]
     paths:
       - 'EarthExplorerAndroid_MVP_v0.7.4_Source.zip'
       - '.github/workflows/earth-unlock-build.yml'
@@ -14,7 +14,7 @@ permissions:
   contents: read
   actions: read
 
-# MY EARTH release pipeline: source ZIP + ordered patches; release candidate v0.10.53
+# MY EARTH release pipeline: source ZIP + ordered patches; release candidate v0.10.54
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -225,6 +225,11 @@ jobs:
         run: python patches/apply_v1052_recording_resume.py source
       - name: Apply v0.10.53 guided first-run setup
         run: python patches/apply_v1053_first_run_setup.py source
+      - name: Apply v0.10.54 personal timeline and additive migration
+        run: python patches/apply_v1054_timeline.py source
+      - name: Verify timeline static safeguards
+        working-directory: source
+        run: python scripts/verify-timeline.py
       - name: Verify Play release policy and account deletion flow
         working-directory: source
         run: python scripts/verify-play-release-policy.py
@@ -238,8 +243,8 @@ jobs:
           grep -F 'applicationId = "com.earthunlock.app"' "$GRADLE"
           grep -F 'compileSdk = 36' "$GRADLE"
           grep -F 'targetSdk = 36' "$GRADLE"
-          grep -F 'versionCode = 106' "$GRADLE"
-          grep -F 'versionName = "0.10.53"' "$GRADLE"
+          grep -F 'versionCode = 107' "$GRADLE"
+          grep -F 'versionName = "0.10.54"' "$GRADLE"
           grep -F 'android:foregroundServiceType="location"' "$MANIFEST"
           grep -F 'android:usesCleartextTraffic="false"' "$MANIFEST"
           grep -F 'android.permission.ACCESS_BACKGROUND_LOCATION' "$MANIFEST"
@@ -251,8 +256,7 @@ jobs:
             echo "Location service must not be exported"
             exit 1
           fi
-          grep -F 'ExplorerBadge("km100000"' app/src/main/java/com/earthunlock/app/BadgeManager.kt
-          grep -F 'ExplorerBadge("area10000"' app/src/main/java/com/earthunlock/app/BadgeManager.kt
+          test ! -e app/src/main/java/com/earthunlock/app/BadgeManager.kt
           echo "Play release configuration checks passed."
       - name: Inspect account menu Kotlin source
         working-directory: source
@@ -308,17 +312,17 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Download exact signed 0.10.52 APK for in-place upgrade regression
+      - name: Download exact signed 0.10.53 APK for in-place upgrade regression
         uses: actions/download-artifact@v4
         with:
           name: MY-EARTH-signed-APK
-          run-id: 46245559811
+          run-id: 46262652710
           github-token: ${{ github.token }}
-          path: previous-1052
+          path: previous-1053
       - name: Stage exact signed candidate APK
         run: |
-          mkdir -p candidate-1053
-          cp source/app/build/outputs/apk/release/app-release.apk candidate-1053/app-release.apk
+          mkdir -p candidate-1054
+          cp source/app/build/outputs/apk/release/app-release.apk candidate-1054/app-release.apk
       - name: Compile isolated Android platform-only regression harness
         env:
           ANDROID_SIGNING_BUNDLE: ${{ secrets.ANDROID_SIGNING_BUNDLE }}
@@ -346,8 +350,8 @@ jobs:
               subprocess.run([os.environ['BT']+'/apksigner','sign','--ks',str(key),'--ks-key-alias',values['keyAlias'],'--ks-pass','env:HARNESS_STORE_PW','--key-pass','env:HARNESS_KEY_PW','--out','platform-test.apk','aligned-harness.apk'],env=env,check=True)
           PY
           "$BT/apksigner" verify platform-test.apk
-          "$BT/apksigner" verify candidate-1053/app-release.apk
-          "$BT/apksigner" verify previous-1052/app-release.apk
+          "$BT/apksigner" verify candidate-1054/app-release.apk
+          "$BT/apksigner" verify previous-1053/app-release.apk
           echo 'Isolated platform harness compiled and signed'
       - name: Android 16 signed upgrade, storage, reboot and first-run regression
         timeout-minutes: 25
@@ -358,5 +362,13 @@ jobs:
         with:
           name: MY-EARTH-onboarding-test
           path: onboarding-1053.png
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Capture timeline UI test screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MY-EARTH-timeline-test
+          path: timeline-1054.png
           if-no-files-found: warn
           retention-days: 30

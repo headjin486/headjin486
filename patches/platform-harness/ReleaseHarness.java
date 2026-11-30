@@ -49,7 +49,7 @@ public final class ReleaseHarness extends Instrumentation {
             String mode=args.getString("mode");
             String version=ctx.getPackageManager().getPackageInfo(ctx.getPackageName(),0).versionName;
             if ("seed".equals(mode)) {
-                require("0.10.52".equals(version),"seed version mismatch");
+                require("0.10.53".equals(version),"seed version mismatch");
                 seed();
                 // Synthetic existing-user preferences; production data is never involved.
                 require(ctx.getSharedPreferences("my_earth_recording_resume",Context.MODE_PRIVATE).edit()
@@ -57,7 +57,7 @@ public final class ReleaseHarness extends Instrumentation {
                     "seed resume prefs failed");
                 result.putString("stream","\nPASS: old app baseline seeded and golden records saved\n");
             } else if ("verify".equals(mode)) {
-                require("0.10.53".equals(version),"update version mismatch");
+                require("0.10.54".equals(version),"update version mismatch");
                 verifyUpgrade();
                 require("complete".equals(ctx.getSharedPreferences("my_earth_first_run",Context.MODE_PRIVATE)
                     .getString("setup_state_v1","")), "Existing install must not receive onboarding");
@@ -72,9 +72,10 @@ public final class ReleaseHarness extends Instrumentation {
                 verifyResources();
                 verifyContours();
                 verifyNewSegment();
-                result.putString("stream","\nPASS: existing GPS records, explored cells, area/distance, transaction rollback, OAuth resources, contour topology and no artificial gap after reboot\n");
+                verifyTimelineStorage();
+                result.putString("stream","\nPASS: existing GPS records, explored cells, area/distance, transaction rollback, OAuth resources, contour topology no artificial gap after reboot, and timeline migration/first reveal area\n");
             } else if ("verifyFreshSkip".equals(mode)) {
-                require("0.10.53".equals(version),"fresh version mismatch");
+                require("0.10.54".equals(version),"fresh version mismatch");
                 require("complete".equals(ctx.getSharedPreferences("my_earth_first_run",Context.MODE_PRIVATE)
                     .getString("setup_state_v1","")), "Skipped setup must be persisted");
                 require(!ctx.getSharedPreferences("my_earth_recording_resume",Context.MODE_PRIVATE)
@@ -87,7 +88,7 @@ public final class ReleaseHarness extends Instrumentation {
                     .getBoolean("location_disclosure_accepted_v1",false), "Skipped location was consented");
                 result.putString("stream","\nPASS: all skipped setup options remain off; setup completion persists\n");
             } else if ("verifyFreshSetup".equals(mode)) {
-                require("0.10.53".equals(version),"fresh setup version mismatch");
+                require("0.10.54".equals(version),"fresh setup version mismatch");
                 require("complete".equals(ctx.getSharedPreferences("my_earth_first_run",Context.MODE_PRIVATE)
                     .getString("setup_state_v1","")), "Setup completion missing");
                 require(ctx.getSharedPreferences("my_earth_recording_resume",Context.MODE_PRIVATE)
@@ -104,7 +105,7 @@ public final class ReleaseHarness extends Instrumentation {
                     == PackageManager.PERMISSION_GRANTED,"Background permission missing");
                 result.putString("stream","\nPASS: actual onboarding permissions and explicit consent persisted without starting recording\n");
             } else if ("verifyRebootFix".equals(mode)) {
-                require("0.10.53".equals(version),"reboot test version mismatch");
+                require("0.10.54".equals(version),"reboot test version mismatch");
                 verifyRebootFix();
                 result.putString("stream","\nPASS: fresh GPS fix persisted after real reboot; stopped recording intent is false\n");
             } else throw new IllegalArgumentException("Unknown mode "+mode);
@@ -166,8 +167,17 @@ public final class ReleaseHarness extends Instrumentation {
     private void verifyUpgrade() throws Exception {
         try(SQLiteOpenHelper s=open()){
             check(s,"initial");
+            try(Cursor c=s.getReadableDatabase().rawQuery("SELECT COUNT(*) FROM points WHERE new_area_m2 IS NULL",null)){
+                require(c.moveToFirst()&&c.getInt(0)==3,"Historical points must retain unknown reveal area");
+            }
+            double initialArea=stat(s,"exploredAreaSquareMeters").doubleValue();
             for(int i=3;i<POINTS.length;i++)record(s,POINTS[i]);
             check(s,"full");
+            try(Cursor c=s.getReadableDatabase().rawQuery("SELECT SUM(new_area_m2), COUNT(new_area_m2) FROM points",null)){
+                require(c.moveToFirst()&&c.getInt(1)==POINTS.length-3,"New records have no exact reveal contribution");
+                require(Math.abs(c.getDouble(0)-(stat(s,"exploredAreaSquareMeters").doubleValue()-initialArea))<0.0001,
+                    "New daily area does not match actual first-time revealed cell area");
+            }
             SQLiteDatabase db=s.getWritableDatabase();
             db.execSQL("UPDATE app_stats SET distance_meters=NULL,last_lat=NULL,last_lon=NULL,last_accuracy=NULL,last_time=NULL,explored_area_m2=NULL WHERE _id=1");
             check(s,"full");
@@ -201,6 +211,26 @@ public final class ReleaseHarness extends Instrumentation {
             }
             db.execSQL("UPDATE app_stats SET distance_meters=NULL,last_lat=NULL,last_lon=NULL,last_accuracy=NULL,last_time=NULL WHERE _id=1");
             require(Math.abs(stat(s,"distanceMeters").doubleValue()-distance)<0.000001,"Distance rebuild ignored segment boundary");
+        }
+    }
+    private void verifyTimelineStorage() throws Exception {
+        try(SQLiteOpenHelper s=open()) {
+            long now=System.currentTimeMillis();
+            Method start=storeClass.getDeclaredMethod("recordAndRevealNewSegment",pointClass,double.class);
+            start.setAccessible(true);
+            double initialArea=stat(s,"exploredAreaSquareMeters").doubleValue();
+            start.invoke(s,pointConstructor.newInstance(36.141,128.361,5f,now-20000),12.0);
+            record(s,new double[]{36.1411,128.361,5,now-10000});
+            // Another visit to the same location must NOT count already revealed cells.
+            record(s,new double[]{36.1411,128.361,5,now});
+            SQLiteDatabase db=s.getReadableDatabase();
+            try(Cursor c=db.rawQuery("SELECT new_area_m2 FROM points ORDER BY time DESC,_id DESC LIMIT 1",null)){
+                require(c.moveToFirst()&&!c.isNull(0)&&c.getDouble(0)==0.0,"Revisit must report exact zero new area");
+            }
+            try(Cursor c=db.rawQuery("SELECT SUM(new_area_m2) FROM points WHERE time>=?",new String[]{Long.toString(now-20000)})){
+                require(c.moveToFirst()&&Math.abs(c.getDouble(0)-(stat(s,"exploredAreaSquareMeters").doubleValue()-initialArea))<0.0001,
+                    "New area must equal exact unique cell contribution");
+            }
         }
     }
     private void verifyRebootFix() throws Exception {

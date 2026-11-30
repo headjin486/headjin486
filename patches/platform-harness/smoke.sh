@@ -121,10 +121,10 @@ run_platform_test() {
   grep -F 'INSTRUMENTATION_CODE: -1' "/tmp/my-earth-$mode.txt"
   grep -F 'PASS:' "/tmp/my-earth-$mode.txt"
 }
-test -s previous-1052/app-release.apk
-test -s candidate-1053/app-release.apk
+test -s previous-1053/app-release.apk
+test -s candidate-1054/app-release.apk
 test -s platform-test.apk
-adb install previous-1052/app-release.apk
+adb install previous-1053/app-release.apk
 launch_check old-1053
 ui_find text English tap
 sleep 3
@@ -132,10 +132,12 @@ ui_find class android.widget.EditText tap
 adb shell input text SmokeTest
 ui_find text Save tap
 sleep 3
+ui_find text "Open my map" tap
+sleep 2
 ui_find text SmokeTest check
 adb install platform-test.apk
 run_platform_test seed
-adb install -r candidate-1053/app-release.apk
+adb install -r candidate-1054/app-release.apk
 launch_check upgrade-before-test-1053
 ui_find text SmokeTest check
 run_platform_test verify
@@ -159,11 +161,19 @@ adb shell input keyevent 4
 sleep 2
 adb shell am start -W -n "$ACT"
 sleep 2
-# Newly async badge loading must still display the collection.
-ui_find content-desc "나의 배지 컬렉션" tap
-ui_find text "나의 배지 컬렉션" check
+# Exercise real timeline menu, current-day distance/area, and date navigation.
+ui_find content-desc "My footsteps" tap
+ui_find text "Monthly total" check
+ui_find text "My footsteps" check
+ui_find text "Newly revealed area" check
+adb exec-out screencap -p > timeline-1054.png
+ui_find content-desc "Previous month" tap
+ui_find text "No local records for this date" check
+ui_find content-desc "Next month" tap
+ui_find text "Monthly total" check
 adb shell input keyevent 4
 sleep 2
+ui_find text SmokeTest check
 # Pan repeatedly inside the map (relative to actual emulator screen).
 read -r width height < <(adb shell wm size | tail -1 | sed -E 's/.* ([0-9]+)x([0-9]+).*/\1 \2/' | tr -d '\r')
 for n in $(seq 1 6); do
@@ -171,7 +181,7 @@ for n in $(seq 1 6); do
   adb shell input swipe "$((width*3/4))" "$((height/3))" "$((width/4))" "$((height*2/5))" 120
 done
 sleep 4
-check_running map-and-badges-1052
+check_running map-and-timeline-1054
 # Exercise background/resume without force stop, then a separate relaunch.
 adb shell input keyevent 3
 sleep 2
@@ -256,7 +266,7 @@ new_user() {
   ui_find text "Open my map" check
 }
 adb uninstall "$PKG"
-adb install candidate-1053/app-release.apk
+adb install candidate-1054/app-release.apk
 launch_check fresh-1053
 new_user
 ui_find text "0 of 4 ready" check
@@ -322,4 +332,4 @@ foreground_running
 ui_find text "Stop recording" tap
 ui_find text "Start recording" check
 echo "PASS: actual location recording starts only upon explicit user action after onboarding"
-echo "All 0.10.53 upgrade, storage preservation, reboot, onboarding, permission and recording checks passed."
+echo "All 0.10.54 timeline, upgrade, storage preservation, reboot, onboarding, permission and recording checks passed."
