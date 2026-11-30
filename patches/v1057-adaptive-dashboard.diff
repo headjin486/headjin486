@@ -1,0 +1,664 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index f52b52a..7e1b532 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -24,8 +24,8 @@ android {
+         applicationId = "com.earthunlock.app"
+         minSdk = 26
+         targetSdk = 36
+-        versionCode = 109
+-        versionName = "0.10.56"
++        versionCode = 110
++        versionName = "0.10.57"
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+     testBuildType = "release"
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 829dfb4..21b08e7 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -29,6 +29,7 @@
+         <receiver android:name=".RecordingBootReceiver" android:exported="false">
+             <intent-filter>
+                 <action android:name="android.intent.action.BOOT_COMPLETED" />
++                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+             </intent-filter>
+         </receiver>
+         <service
+diff --git a/app/src/main/java/com/earthunlock/app/MainActivity.kt b/app/src/main/java/com/earthunlock/app/MainActivity.kt
+index fd0b68c..257e75a 100644
+--- a/app/src/main/java/com/earthunlock/app/MainActivity.kt
++++ b/app/src/main/java/com/earthunlock/app/MainActivity.kt
+@@ -317,29 +317,18 @@ class MainActivity : Activity() {
+             setMargins(dp(12), dp(10), dp(12), 0)
+         })
+ 
++        // A compact single-row bottom panel leaves more of the map visible.
+         val panel = LinearLayout(this).apply {
+-            orientation = LinearLayout.VERTICAL
+-            setPadding(dp(14), dp(12), dp(14), dp(14))
+-            background = dashboardSurface(Color.argb(248, 15, 29, 43), 24, Color.rgb(61, 80, 94))
+-        }
+-        val titleRow = LinearLayout(this).apply {
+             orientation = LinearLayout.HORIZONTAL
+             gravity = Gravity.CENTER_VERTICAL
++            setPadding(dp(12), dp(8), dp(10), dp(8))
++            background = dashboardSurface(Color.argb(248, 15, 29, 43), 24, Color.rgb(61, 80, 94))
+         }
+-        titleRow.addView(TextView(this).apply {
+-            text = getString(R.string.dashboard_footsteps)
+-            textSize = 16f
+-            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+-            setTextColor(Color.WHITE)
+-        }, LinearLayout.LayoutParams(0, -2, 1f))
+         trackingStatusText = TextView(this).apply {
+             textSize = 12f
+             setTextColor(lime)
+             typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+-            gravity = Gravity.END
+         }
+-        titleRow.addView(trackingStatusText, LinearLayout.LayoutParams(-2, -2))
+-        panel.addView(titleRow)
+         countText = TextView(this).apply {
+             text = "—"
+             textSize = 34f
+@@ -368,37 +357,11 @@ class MainActivity : Activity() {
+             setCompoundDrawablesRelative(icon, null, null, null)
+             compoundDrawablePadding = dp(5)
+         }
+-        val summaryRow = LinearLayout(this).apply {
+-            orientation = LinearLayout.HORIZONTAL
+-            gravity = Gravity.CENTER_VERTICAL
+-        }
+-        val metricsColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+-        metricsColumn.addView(countText, LinearLayout.LayoutParams(-1, dp(46)))
+-        metricsColumn.addView(percentText, LinearLayout.LayoutParams(-1, -2))
+-        summaryRow.addView(metricsColumn, LinearLayout.LayoutParams(0, -2, 1f))
+-        // Preserve the existing action positions and combined cloud/account actions.
+-        val accountToolsColumn = LinearLayout(this).apply {
+-            orientation = LinearLayout.VERTICAL
+-            gravity = Gravity.CENTER_HORIZONTAL
+-        }
+-        accountToolsColumn.addView(timelineButton, LinearLayout.LayoutParams(-1, dp(48)))
+-        val accountBackupButton = Button(this).apply {
+-            text = getString(R.string.account_short)
+-            styleActionButton(this, primary = false, compact = true)
+-            contentDescription = getString(R.string.menu_account)
+-            setOnClickListener { showAccountAndBackup() }
+-        }
+-        accountToolsColumn.addView(accountBackupButton, LinearLayout.LayoutParams(-1, dp(48)).apply {
+-            topMargin = dp(4)
+-        })
+-        val accountWidth = if (config.screenWidthDp < 350 || sidePanel) 104 else 120
+-        summaryRow.addView(accountToolsColumn, LinearLayout.LayoutParams(dp(accountWidth), -2).apply {
+-            marginStart = dp(8)
+-        })
+-        panel.addView(summaryRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+         recordActionButton = Button(this).apply {
+             text = getString(R.string.explore_start)
+-            styleActionButton(this, primary = true)
++            styleActionButton(this, primary = true, compact = true)
++            textSize = 14f
++            maxLines = 2
+             setOnClickListener {
+                 if (LocationTrackingService.isRunning) {
+                     startRequestedAt = 0L
+@@ -412,8 +375,33 @@ class MainActivity : Activity() {
+                 }
+             }
+         }
+-        panel.addView(recordActionButton, LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(12) })
+-
++        val metricsColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
++        metricsColumn.addView(TextView(this).apply {
++            text = getString(R.string.dashboard_area_label)
++            textSize = 12f
++            setTextColor(Color.rgb(208, 222, 231))
++        })
++        metricsColumn.addView(countText, LinearLayout.LayoutParams(-1, dp(42)))
++        metricsColumn.addView(percentText, LinearLayout.LayoutParams(-1, -2))
++        metricsColumn.addView(trackingStatusText, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
++        panel.addView(metricsColumn, LinearLayout.LayoutParams(0, -2, 1f))
++        val recordToolsColumn = LinearLayout(this).apply {
++            orientation = LinearLayout.VERTICAL
++            gravity = Gravity.CENTER_HORIZONTAL
++        }
++        recordToolsColumn.addView(timelineButton, LinearLayout.LayoutParams(-1, dp(48)))
++        recordToolsColumn.addView(recordActionButton, LinearLayout.LayoutParams(-1, dp(48)).apply {
++            topMargin = dp(4)
++        })
++        // On wide screens keep the controls compact instead of stretching across the map.
++        val controlWidth = when {
++            config.screenWidthDp < 350 || sidePanel -> 116
++            config.screenWidthDp >= 600 -> 156
++            else -> 132
++        }
++        panel.addView(recordToolsColumn, LinearLayout.LayoutParams(dp(controlWidth), -2).apply {
++            marginStart = dp(8)
++        })
+         root.addView(panel, FrameLayout.LayoutParams(
+             if (sidePanel) dp(panelWidth) else -1,
+             -2,
+@@ -695,41 +683,85 @@ class MainActivity : Activity() {
+     }
+ 
+     private fun showAccountAndBackup() {
++        if (isFinishing || isDestroyed) return
+         val connected = googleConnected()
+         val enabled = FirebaseBackupManager.isEnabled(this)
+-        val options = mutableListOf<Pair<String, () -> Unit>>()
+-        options.add(getString(if (connected) R.string.account_connected else R.string.account_connect) to {
+-            if (connected) showAccountStatus() else startGoogleRecoveryFlow(restoreExisting = false)
+-        })
+-        options.add(getString(if (enabled) R.string.backup_enabled else R.string.backup_disabled) to { showAccountStatus() })
++        val user = FirebaseAuth.getInstance().currentUser
++        val scroll = android.widget.ScrollView(this).apply { isFillViewport = false }
++        val body = LinearLayout(this).apply {
++            orientation = LinearLayout.VERTICAL
++            setPadding(dp(20), dp(8), dp(20), dp(12))
++        }
++        scroll.addView(body)
++        fun line(value: String, heading: Boolean = false) = TextView(this).apply {
++            text = value
++            textSize = if (heading) 16f else 13f
++            setTextColor(if (heading) Color.rgb(29, 38, 35) else Color.rgb(89, 104, 99))
++            if (heading) typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
++        }
++        fun section() {
++            body.addView(android.view.View(this).apply { setBackgroundColor(Color.rgb(226, 231, 228)) },
++                LinearLayout.LayoutParams(-1, dp(1)).apply { topMargin = dp(8); bottomMargin = dp(8) })
++        }
++        val dialog = AlertDialog.Builder(this).setTitle(R.string.menu_account)
++            .setView(scroll).setPositiveButton(R.string.close, null).create()
++        fun action(title: Int, click: () -> Unit) {
++            body.addView(Button(this).apply {
++                text = getString(title)
++                isAllCaps = false
++                textSize = 14f
++                minHeight = dp(48)
++                setTextColor(Color.rgb(47, 103, 77))
++                background = android.graphics.drawable.RippleDrawable(
++                    android.content.res.ColorStateList.valueOf(Color.argb(34, 47, 103, 77)),
++                    dashboardSurface(Color.rgb(235, 243, 237), 12, Color.rgb(220, 232, 222)), null)
++                setOnClickListener { click() }
++            }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
++        }
++        body.addView(line(getString(if (connected) R.string.account_connected else R.string.account_unconnected), true))
++        if (connected && !user?.email.isNullOrBlank()) body.addView(line(user?.email.orEmpty()))
++        if (!connected) action(R.string.account_connect) {
++            dialog.dismiss(); startGoogleRecoveryFlow(restoreExisting = false)
++        }
++        section()
++        body.addView(line(getString(if (enabled) R.string.backup_enabled else R.string.backup_disabled), true))
++        val lastBackup = line(getString(R.string.backup_checking))
++        body.addView(lastBackup)
++        body.addView(line(getString(R.string.backup_scope)))
+         if (enabled) {
+-            options.add(getString(R.string.backup_now) to { syncBackupNow() })
+-            options.add(getString(R.string.backup_off) to {
++            action(R.string.backup_now) { dialog.dismiss(); syncBackupNow() }
++            action(R.string.backup_off) {
++                dialog.dismiss()
+                 AlertDialog.Builder(this).setTitle(R.string.backup_off)
+                     .setMessage(R.string.backup_off_note)
+-                    .setNegativeButton(R.string.cancel, null)
++                    .setNegativeButton(R.string.cancel) { _, _ -> showAccountAndBackup() }
+                     .setPositiveButton(R.string.backup_off) { _, _ ->
+-                        FirebaseBackupManager.setEnabled(this, false)
+-                        showAccountAndBackup()
++                        FirebaseBackupManager.setEnabled(this, false); showAccountAndBackup()
+                     }.show()
+-            })
+-        } else {
+-            options.add(getString(R.string.setup_backup_accept) to {
+-                if (googleConnected()) confirmCloudBackupOptIn()
+-                else AlertDialog.Builder(this).setTitle(R.string.account_connect)
+-                    .setMessage(R.string.backup_connect_first)
+-                    .setNegativeButton(R.string.cancel, null)
+-                    .setPositiveButton(R.string.account_connect) { _, _ -> startGoogleRecoveryFlow(false) }.show()
+-            })
++            }
++        } else if (connected) {
++            action(R.string.setup_backup_accept) {
++                dialog.dismiss(); confirmCloudBackupOptIn { showAccountAndBackup() }
++            }
+         }
+-        options.add(getString(R.string.account_restore) to {
++        section()
++        action(R.string.account_restore) {
++            dialog.dismiss()
+             AlertDialog.Builder(this).setTitle(R.string.account_restore)
+                 .setMessage(R.string.account_restore_note)
+-                .setNegativeButton(R.string.cancel, null)
++                .setNegativeButton(R.string.cancel) { _, _ -> showAccountAndBackup() }
+                 .setPositiveButton(R.string.account_restore) { _, _ -> startGoogleRecoveryFlow(true) }.show()
+-        })
+-        options.add(getString(R.string.account_management) to { showAccountManagement() })
+-        showActionList(R.string.menu_account, options)
++        }
++        section()
++        action(R.string.account_management) {
++            dialog.dismiss(); showAccountManagement()
++        }
++        dialog.show()
++        FirebaseBackupManager.getLastSuccessfulBackup(this) { last ->
++            runOnUiThread {
++                if (!isFinishing && !isDestroyed && dialog.isShowing) lastBackup.text = last
++            }
++        }
+     }
+ 
+     private fun syncBackupNow() {
+@@ -738,28 +770,8 @@ class MainActivity : Activity() {
+         }
+     }
+ 
+-    private fun showAccountStatus() {
+-        val user = FirebaseAuth.getInstance().currentUser
+-        val account = when {
+-            googleConnected() -> getString(R.string.account_email, user?.email ?: getString(R.string.account_connected))
+-            user != null -> getString(R.string.account_anonymous)
+-            else -> getString(R.string.account_unconnected)
+-        }
+-        val backup = getString(if (FirebaseBackupManager.isEnabled(this)) R.string.backup_enabled else R.string.backup_disabled)
+-        val dialog = AlertDialog.Builder(this).setTitle(R.string.account_status)
+-            .setMessage(listOf(account, backup, getString(R.string.backup_checking), getString(R.string.backup_scope)).joinToString("\n\n"))
+-            .setPositiveButton(R.string.close, null).show()
+-        FirebaseBackupManager.getLastSuccessfulBackup(this) { last ->
+-            runOnUiThread {
+-                if (!isFinishing && !isDestroyed && dialog.isShowing)
+-                    dialog.setMessage(listOf(account, backup, last, getString(R.string.backup_scope)).joinToString("\n\n"))
+-            }
+-        }
+-    }
+-
+     private fun showAccountManagement() {
+         showActionList(R.string.account_management, listOf(
+-            getString(R.string.account_status) to { showAccountStatus() },
+             getString(R.string.account_delete) to { confirmAccountDeletion() }
+         ))
+     }
+@@ -801,7 +813,7 @@ class MainActivity : Activity() {
+         }
+     }
+ 
+-    private fun confirmCloudBackupOptIn() {
++    private fun confirmCloudBackupOptIn(afterChange: (() -> Unit)? = null) {
+         if (isFinishing || isDestroyed) return
+         refreshFirstRunSetup()
+         AlertDialog.Builder(this)
+@@ -810,14 +822,17 @@ class MainActivity : Activity() {
+             .setNegativeButton(R.string.setup_backup_decline) { _, _ ->
+                 FirebaseBackupManager.setEnabled(this, false)
+                 refreshFirstRunSetup()
++                afterChange?.invoke()
+             }
+             .setPositiveButton(R.string.setup_backup_accept) { _, _ ->
+                 FirebaseBackupManager.setEnabled(this, true)
+                 refreshFirstRunSetup()
++                afterChange?.invoke()
+                 FirebaseBackupManager.requestSyncIfEnabled(this, store, true) { message ->
+                     runOnUiThread { Toast.makeText(this, message, Toast.LENGTH_LONG).show() }
+                 }
+             }
++            .setOnCancelListener { afterChange?.invoke() }
+             .show()
+     }
+ 
+diff --git a/app/src/main/java/com/earthunlock/app/RecordingResume.kt b/app/src/main/java/com/earthunlock/app/RecordingResume.kt
+index e8502b2..e9135e7 100644
+--- a/app/src/main/java/com/earthunlock/app/RecordingResume.kt
++++ b/app/src/main/java/com/earthunlock/app/RecordingResume.kt
+@@ -77,7 +77,8 @@ object RecordingResume {
+ /** No direct-boot access: wait until Android makes app-private data available. */
+ class RecordingBootReceiver : BroadcastReceiver() {
+     override fun onReceive(context: Context, intent: Intent) {
+-        if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
++        if (intent.action != Intent.ACTION_BOOT_COMPLETED &&
++            intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
+         if (!RecordingResume.requested(context) || !RecordingResume.enabled(context)) return
+         try {
+             if (RecordingResume.eligible(context)) {
+diff --git a/app/src/main/java/com/earthunlock/app/TimelineActivity.kt b/app/src/main/java/com/earthunlock/app/TimelineActivity.kt
+index 9e6e007..e24275e 100644
+--- a/app/src/main/java/com/earthunlock/app/TimelineActivity.kt
++++ b/app/src/main/java/com/earthunlock/app/TimelineActivity.kt
+@@ -67,6 +67,8 @@ class TimelineActivity : Activity() {
+     private var month = YearMonth.from(selected)
+     private var days: Map<LocalDate, TimelineDay> = emptyMap()
+     private var loadedMonth: YearMonth? = null
++    private val wideViewport: Boolean get() = resources.configuration.screenWidthDp >= 600
++    private val compactWide: Boolean get() = wideViewport && resources.configuration.fontScale <= 1.15f
+     private val locale: Locale get() = resources.configuration.locales[0]
+     private fun dp(n: Int) = (n * resources.displayMetrics.density + .5f).toInt()
+     private fun shape(fill: Int, radius: Int) = GradientDrawable().apply {
+@@ -127,9 +129,11 @@ class TimelineActivity : Activity() {
+         header.addView(info, widthHeight(dp(48), dp(48)))
+         root.addView(header, widthHeight(-1, -2))
+ 
+-        val scroll = ScrollView(this).apply { isFillViewport = false; overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS }
+-        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(8), dp(14), dp(18)) }
+-        val bodyWidth = if (resources.configuration.screenWidthDp > 640) dp(600) else -1
++        val scroll = TimelineViewportScroll(this, dp(156), compactWide).apply {
++            isFillViewport = false; overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
++        }
++        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(if (compactWide) 4 else 8), dp(14), dp(if (compactWide) 8 else 18)) }
++        val bodyWidth = if (wideViewport) dp(680).coerceAtMost(dp(resources.configuration.screenWidthDp)) else -1
+         root.addView(scroll, LinearLayout.LayoutParams(bodyWidth, 0, 1f))
+         scroll.addView(body, FrameLayout.LayoutParams(-1, -2))
+         val navigation = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+@@ -141,12 +145,12 @@ class TimelineActivity : Activity() {
+         body.addView(navigation)
+         monthlyTotal = label("", 15f, muted).apply { gravity = Gravity.CENTER }
+         body.addView(monthlyTotal, widthHeight(-1, -2))
+-        spacer(body, 12)
++        spacer(body, if (compactWide) 5 else 12)
+         calendar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+         body.addView(calendar, widthHeight(-1, -2))
+-        spacer(body, 12)
++        spacer(body, if (compactWide) 5 else 12)
+         body.addView(View(this).apply { setBackgroundColor(Color.rgb(226, 231, 228)) }, widthHeight(-1, dp(1)))
+-        spacer(body, 12)
++        spacer(body, if (compactWide) 5 else 12)
+         dateText = label("", 20f, ink, true)
+         // The clickable licence credit remains visible immediately adjacent to
+         // the map whenever tiles are visible. No overlay obscures the route.
+@@ -160,7 +164,7 @@ class TimelineActivity : Activity() {
+             visibility = View.INVISIBLE
+         }
+         body.addView(TimelineDateHeader(this, dateText, attribution, dp(8)), widthHeight(-1, -2))
+-        spacer(body, 6)
++        spacer(body, if (compactWide) 3 else 6)
+ 
+         // The rounded map shows ONLY the selected day's route; it is not a snapshot of all-time fog.
+         mapFrame = FrameLayout(this).apply { background = shape(Color.rgb(237, 241, 237), 17); clipToOutline = true }
+@@ -225,7 +229,8 @@ class TimelineActivity : Activity() {
+         // Reclaim the former 54dp footer without crowding small screens.
+         val mapHeight = (resources.configuration.screenHeightDp * 0.36f).toInt().coerceIn(254, 288)
+         body.addView(mapFrame, widthHeight(-1, dp(mapHeight)))
+-        spacer(body, 12)
++        scroll.routeMap = mapFrame
++        spacer(body, if (compactWide) 5 else 12)
+         val metrics = LinearLayout(this).apply { gravity = Gravity.CENTER }
+         fun metric(title: Int): TextView {
+             val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
+@@ -263,11 +268,11 @@ class TimelineActivity : Activity() {
+         val weekdays = row()
+         val names = resources.getStringArray(R.array.timeline_weekdays)
+         for (i in 0..6) weekdays.addView(label(names[i], 13f, muted, true).apply { gravity = Gravity.CENTER },
+-            LinearLayout.LayoutParams(0, dp(25), 1f))
++            LinearLayout.LayoutParams(0, dp(if (compactWide) 22 else 25), 1f))
+         calendar.addView(weekdays)
+         val offset = month.atDay(1).dayOfWeek.value % 7
+         val count = ((offset + month.lengthOfMonth() + 6) / 7) * 7
+-        val cellHeight = dp(48).coerceAtLeast((dp(48) * resources.configuration.fontScale).toInt())
++        val cellHeight = if (compactWide) dp(42) else dp(48).coerceAtLeast((dp(48) * resources.configuration.fontScale).toInt())
+         val valueHeight = dp(19).coerceAtLeast((dp(19) * resources.configuration.fontScale).toInt())
+         for (week in 0 until count / 7) {
+             val weekRow = row()
+@@ -403,6 +408,38 @@ class TimelineActivity : Activity() {
+     }
+ }
+ 
++/**
++ * On an unfolded screen, measure the existing vertical content first and let
++ * the route map occupy the remaining viewport. Keep the normal handset layout
++ * and allow scrolling if a short window or large text requires more space.
++ */
++private class TimelineViewportScroll(context: Context, private val minimumMap: Int,
++                                     private val fitMap: Boolean) : ScrollView(context) {
++    var routeMap: View? = null
++    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
++        val route = routeMap
++        val body = getChildAt(0)
++        if (!fitMap || route == null || body == null ||
++            View.MeasureSpec.getMode(heightMeasureSpec) == View.MeasureSpec.UNSPECIFIED) {
++            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
++            return
++        }
++        val params = route.layoutParams
++        params.height = minimumMap
++        route.forceLayout()
++        body.forceLayout()
++        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
++        val available = measuredHeight - paddingTop - paddingBottom
++        val target = (available - (body.measuredHeight - route.measuredHeight)).coerceAtLeast(minimumMap)
++        if (target != minimumMap) {
++            params.height = target
++            route.forceLayout()
++            body.forceLayout()
++            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
++        }
++    }
++}
++
+ /** Keep date and visible licence adjacent; stack rather than truncate if needed. */
+ private class TimelineDateHeader(
+     context: Context,
+diff --git a/app/src/main/res/values-ja/strings.xml b/app/src/main/res/values-ja/strings.xml
+index 87f3c1e..35a012c 100644
+--- a/app/src/main/res/values-ja/strings.xml
++++ b/app/src/main/res/values-ja/strings.xml
+@@ -49,18 +49,18 @@
+     <string name="dashboard_recording">● 記録中</string>
+     <string name="dashboard_starting">● 開始中…</string>
+     <string name="dashboard_stopped">● 停止中</string>
+-    <string name="resume_title">再起動後の自動記録</string>
++    <string name="resume_title">再起動・更新後の自動記録</string>
+     <string name="resume_off">状態：オフ</string>
+     <string name="resume_needs_location">状態：正確な位置情報と常に許可する位置情報の権限が必要です</string>
+     <string name="resume_needs_notification">状態：記録通知を許可してください</string>
+     <string name="resume_needs_location_services">状態：端末の位置情報をオンにしてください</string>
+-    <string name="resume_ready">状態：有効。記録中に再起動した場合、記録を再開します。</string>
+-    <string name="resume_disclosure">MY EARTH は、端末の再起動後に足あとの記録を再開するため、アプリを閉じているときや使用していないときにも GPS の緯度・経度、精度、測定時刻を収集します。この機能に明示的に同意し、バックグラウンドでの位置情報を許可した場合に限り、再起動前に記録を開始し、停止していなければ記録を再開します。元の GPS 座標と移動経路は端末内に保存され、広告や分析には使用しません。記録中は通知が表示され、アプリまたは通知から停止できます。この機能を有効にせず手動記録を利用することもできます。</string>
++    <string name="resume_ready">状態：有効。記録中に再起動またはアプリを更新した場合、記録を再開します。</string>
++    <string name="resume_disclosure">MY EARTH は、端末の再起動またはアプリ更新後に足あとの記録を再開するため、アプリを閉じているときや使用していないときにも GPS の緯度・経度、精度、測定時刻を収集します。この機能に明示的に同意し、バックグラウンドでの位置情報を許可した場合に限り、再起動または更新前に記録を開始し、停止していなければ記録を再開します。元の GPS 座標と移動経路は端末内に保存され、広告や分析には使用しません。記録中は通知が表示され、アプリまたは通知から停止できます。この機能を有効にせず手動記録を利用することもできます。</string>
+     <string name="resume_accept">同意して自動再開を有効にする</string>
+     <string name="resume_disable">自動再開をオフにする</string>
+     <string name="resume_settings">設定を開く</string>
+     <string name="resume_allow_always">常に許可</string>
+-    <string name="resume_permission_instructions">アプリ情報 → 権限 → 位置情報 で正確な位置情報を有効にし、「%1$s」を選択してください。再起動後に記録を再開できるよう通知も許可してください。許可済みの場合は設定を閉じてください。</string>
++    <string name="resume_permission_instructions">アプリ情報 → 権限 → 位置情報 で正確な位置情報を有効にし、「%1$s」を選択してください。再起動・更新後に記録を再開できるよう通知も許可してください。許可済みの場合は設定を閉じてください。</string>
+     <string name="resume_paused">● 記録の再開が必要です</string>
+     <string name="resume_reminder_title">MY EARTH の記録が一時停止しています</string>
+     <string name="resume_reminder_body">アプリを開いて記録を再開し、位置情報と通知の権限を確認してください。</string>
+@@ -73,7 +73,7 @@
+     <string name="setup_backup_body">端末を変更しても公開済みの地図を保護します。</string>
+     <string name="setup_location">位置情報の権限</string>
+     <string name="setup_location_body">記録のために正確な位置情報を許可します。</string>
+-    <string name="setup_resume">再起動後の自動記録</string>
++    <string name="setup_resume">再起動・更新後の自動記録</string>
+     <string name="setup_resume_body">再起動後も記録を再開できます。</string>
+     <string name="setup_finish">地図を開く</string>
+     <string name="setup_skip_note">任意の設定は後から変更できます。「記録開始」を選択するまで記録は始まりません。</string>
+@@ -87,7 +87,7 @@
+     <string name="setup_save_failed">設定を保存できませんでした。再試行してください。</string>
+     <string name="setup_location_agree">同意して位置情報を許可</string>
+     <string name="setup_location_denied">通った道の地図を公開するには正確な位置情報が必要です。設定で許可するか、記録せずに続けてください。</string>
+-    <string name="setup_location_disclosure">MY EARTH は、記録を明示的に開始した場合にのみ GPS の緯度・経度、精度、測定時刻を収集し、現在地の表示と移動経路周辺の地図の公開に利用します。記録は停止するまで、画面が消えているときや他のアプリを使用中も Android のフォアグラウンドサービスで継続し、記録通知を表示します。元の GPS 座標、移動経路、時刻は端末内に保存されます。クラウドバックアップに別途同意した場合、公開済みの 5m 地図セルの識別子のみが Firebase に保存されます。元の GPS や時系列の移動経路はアップロードされません。地図表示のため地図タイル提供元に地図領域のリクエストを送信する場合があります。この手順では位置情報の権限のみを許可し、「記録開始」を選択するまで記録しません。再起動後の自動記録には別途同意と権限が必要です。</string>
++    <string name="setup_location_disclosure">MY EARTH は、記録を明示的に開始した場合にのみ GPS の緯度・経度、精度、測定時刻を収集し、現在地の表示と移動経路周辺の地図の公開に利用します。記録は停止するまで、画面が消えているときや他のアプリを使用中も Android のフォアグラウンドサービスで継続し、記録通知を表示します。元の GPS 座標、移動経路、時刻は端末内に保存されます。クラウドバックアップに別途同意した場合、公開済みの 5m 地図セルの識別子のみが Firebase に保存されます。元の GPS や時系列の移動経路はアップロードされません。地図表示のため地図タイル提供元に地図領域のリクエストを送信する場合があります。この手順では位置情報の権限のみを許可し、「記録開始」を選択するまで記録しません。再起動・更新後の自動記録には別途同意と権限が必要です。</string>
+     <string name="setup_backup_consent_title">クラウドバックアップを有効にしますか？</string>
+     <string name="setup_backup_consent_body">Google アカウントに接続するだけではバックアップは開始されません。同意すると公開済みの地図セル識別子のみがクラウドに保存されます。元の GPS 座標と時系列の移動経路はアップロードされません。既存のクラウドの地図セルと端末の地図セルは統合されます。</string>
+     <string name="setup_backup_decline">アカウント接続のみ</string>
+@@ -115,7 +115,7 @@
+     <string name="language_japanese">日本語</string>
+     <string name="permission_required_body">移動経路の周囲12mの地図を公開するには正確な位置情報が必要です。アプリ設定で許可してから再試行してください。</string>
+     <string name="location_disclosure_body">MY EARTH は、記録を明示的に開始した場合にのみ GPS の緯度・経度、精度、測定時刻を処理し、現在地を表示して通った道の周辺の地図を公開します。\n\n記録を停止するまで、画面が消えているときや他のアプリを使用中も Android のフォアグラウンドサービスで位置情報の記録を継続し、記録通知を表示します。\n\n元の GPS 座標と時系列の移動経路は端末内に保存します。クラウドバックアップに別途同意した場合に限り公開済みの 5m 地図セル識別子を Firebase に保存します。元の GPS や経路はアップロードされません。地図表示のためタイル提供元へ地図領域のリクエストを送信する場合があります。\n\n同意しない場合は位置情報の権限を要求せず、記録を開始しません。</string>
+-    <string name="privacy_body">MY EARTH プライバシーポリシー（0.10.56）\n運営者・お問い合わせ：MY EARTH · headjin486@gmail.com\n\n1. 取り扱う情報と目的\n記録を開始した場合、GPS の緯度・経度、精度、時刻を処理し、現在地の表示、訪問済み地図の公開、記録統計を提供します。Firebase Authentication は匿名 ID と任意の Google アカウントの連携・復元に利用します。\n\n2. 位置情報の記録\n記録は利用者が開始し、アプリまたは通知から停止できます。画面が消えているときや他のアプリを使用中もフォアグラウンドサービスで記録します。再起動後の自動再開は別途同意し、正確な位置情報、バックグラウンド位置情報、通知を許可し、再起動前に記録中だった場合に限り、アプリを閉じているときや使用していないときにも位置情報を収集します。自動再開の無効化、記録の停止、権限の取り消しが可能です。\n\n3. 保存と保持\n元の GPS 座標、時刻、移動経路は端末内のアプリ専用 SQLite に保存され、クラウドの地図バックアップには送信されません。アプリデータの消去またはアンインストールにより端末内の記録は削除されます。Android の自動バックアップは無効です。別途バックアップに同意した場合のみ、公開済みの 5m 地図セル識別子を Firebase Cloud Firestore のソウルリージョンに UID ごとに保存します。新規バックアップ設定には Google 連携が必要です。旧匿名バックアップは連携するまで既存 UID に紐づきます。バックアップの無効化と削除は別の操作であり、クラウドのデータは削除を要求するまで保存されます。\n\n4. 外部サービス\nFirebase Authentication：認証とアカウント連携。Cloud Firestore：任意の地図セルバックアップ。OpenStreetMap ベースの地図提供元：地図表示のため IP アドレス、リクエストした地図領域、アクセス時刻が処理される場合があります。広告や分析目的で位置情報は収集しません。\n\n5. 利用者の選択\nAndroid の設定から権限を取り消し、アプリから記録、自動再開、バックアップを停止できます。アカウントおよびクラウドデータの削除を要求できます。端末内の記録とクラウドバックアップは別々です。\n\n6. お問い合わせ\nheadjin486@gmail.com</string>
++    <string name="privacy_body">MY EARTH プライバシーポリシー（0.10.57）\n運営者・お問い合わせ：MY EARTH · headjin486@gmail.com\n\n1. 取り扱う情報と目的\n記録を開始した場合、GPS の緯度・経度、精度、時刻を処理し、現在地の表示、訪問済み地図の公開、記録統計を提供します。Firebase Authentication は匿名 ID と任意の Google アカウントの連携・復元に利用します。\n\n2. 位置情報の記録\n記録は利用者が開始し、アプリまたは通知から停止できます。画面が消えているときや他のアプリを使用中もフォアグラウンドサービスで記録します。再起動後の自動再開は別途同意し、正確な位置情報、バックグラウンド位置情報、通知を許可し、再起動または更新前に記録中だった場合に限り、アプリを閉じているときや使用していないときにも位置情報を収集します。自動再開の無効化、記録の停止、権限の取り消しが可能です。\n\n3. 保存と保持\n元の GPS 座標、時刻、移動経路は端末内のアプリ専用 SQLite に保存され、クラウドの地図バックアップには送信されません。アプリデータの消去またはアンインストールにより端末内の記録は削除されます。Android の自動バックアップは無効です。別途バックアップに同意した場合のみ、公開済みの 5m 地図セル識別子を Firebase Cloud Firestore のソウルリージョンに UID ごとに保存します。新規バックアップ設定には Google 連携が必要です。旧匿名バックアップは連携するまで既存 UID に紐づきます。バックアップの無効化と削除は別の操作であり、クラウドのデータは削除を要求するまで保存されます。\n\n4. 外部サービス\nFirebase Authentication：認証とアカウント連携。Cloud Firestore：任意の地図セルバックアップ。OpenStreetMap ベースの地図提供元：地図表示のため IP アドレス、リクエストした地図領域、アクセス時刻が処理される場合があります。広告や分析目的で位置情報は収集しません。\n\n5. 利用者の選択\nAndroid の設定から権限を取り消し、アプリから記録、自動再開、バックアップを停止できます。アカウントおよびクラウドデータの削除を要求できます。端末内の記録とクラウドバックアップは別々です。\n\n6. お問い合わせ\nheadjin486@gmail.com</string>
+     <string name="menu_profile">マイプロフィール</string>
+     <string name="menu_account">アカウントとバックアップ</string>
+     <string name="menu_location">位置情報と記録設定</string>
+@@ -220,4 +220,5 @@
+     <string name="delete_chunks_error">クラウドバックアップを削除できなかったため、アカウントは削除されていません。再試行してください。詳細：%1$s</string>
+     <string name="delete_process_error">クラウドバックアップの削除処理に失敗したため、アカウントは削除されていません。詳細：%1$s</string>
+     <string name="delete_query_error">クラウドバックアップを確認できなかったため、アカウントは削除されていません。接続後に再試行してください。詳細：%1$s</string>
++    <string name="dashboard_area_label">公開面積</string>
+ </resources>
+\ No newline at end of file
+diff --git a/app/src/main/res/values-ko/strings.xml b/app/src/main/res/values-ko/strings.xml
+index a281271..27c9140 100644
+--- a/app/src/main/res/values-ko/strings.xml
++++ b/app/src/main/res/values-ko/strings.xml
+@@ -43,7 +43,7 @@
+     <string name="save">저장</string>
+     <string name="nickname_invalid">2~12자 문자·숫자·밑줄만 사용할 수 있습니다.</string>
+     <string name="privacy_title">MY EARTH 개인정보 처리 안내</string>
+-    <string name="privacy_body">MY EARTH 개인정보 처리방침 (0.10.56)\n운영자 및 문의: MY EARTH · headjin486@gmail.com\n\n1. 처리하는 정보와 목적\n사용자가 시작한 발자취 기록을 위해 GPS 위도·경도, 정확도, 시각을 처리하여 현재 위치, 지도 해금, 이동 통계를 제공합니다. Firebase 인증은 익명 UID 및 선택한 Google 계정 연결·복구에 이용합니다.\n\n2. 위치 기록\n기록은 사용자가 직접 시작하고 앱 또는 알림에서 종료할 수 있습니다. 화면이 꺼지거나 다른 앱을 사용하는 동안에도 포그라운드 서비스가 위치를 처리합니다. 재부팅 후 자동 재개는 별도로 동의하고 정확한 위치·항상 허용·알림 권한을 허용한 경우에만 사용하며, 재부팅 전 기록이 진행 중이었을 때 앱이 닫혀 있거나 사용 중이 아닐 때에도 위치를 수집합니다. 자동 재개를 끄거나 기록을 종료하거나 권한을 철회할 수 있습니다.\n\n3. 저장 및 보유\n원본 GPS 좌표, 시각 및 이동 경로는 기기 내부 앱 전용 SQLite에 저장되며 클라우드 지도 백업으로 전송하지 않습니다. 앱 데이터 삭제 또는 제거 시 로컬 기록은 삭제됩니다. Android 자동 백업은 꺼져 있습니다. 별도 백업 동의 시 해금된 5m 지도 셀 식별자만 Firebase Cloud Firestore 서울 리전에 UID별로 보관합니다. 새 백업 설정에는 Google 연결이 필요하며 이전 익명 계정 백업은 연결하기 전까지 기존 UID에 귀속됩니다. 백업 끄기와 서버 백업 삭제는 별개이며, 서버 백업은 이용자가 삭제할 때까지 보유합니다.\n\n4. 외부 서비스\nFirebase Authentication: 인증 및 Google 계정 연결. Firebase Cloud Firestore: 선택적 해금 지도 셀 백업. OpenStreetMap 기반 지도 공급자: 지도 타일 요청 과정에서 IP, 요청 영역, 접속 시각 처리 가능. 광고·분석 목적으로 위치를 수집하지 않습니다.\n\n5. 이용자의 선택\nAndroid 설정에서 위치 및 알림 권한을 철회할 수 있고, 앱에서 기록·자동 재개·클라우드 백업을 끄거나 계정 및 클라우드 데이터 삭제를 요청할 수 있습니다. 서버 백업 삭제와 기기 내부 기록 삭제는 별개입니다.\n\n6. 문의\nheadjin486@gmail.com</string>
++    <string name="privacy_body">MY EARTH 개인정보 처리방침 (0.10.57)\n운영자 및 문의: MY EARTH · headjin486@gmail.com\n\n1. 처리하는 정보와 목적\n사용자가 시작한 발자취 기록을 위해 GPS 위도·경도, 정확도, 시각을 처리하여 현재 위치, 지도 해금, 이동 통계를 제공합니다. Firebase 인증은 익명 UID 및 선택한 Google 계정 연결·복구에 이용합니다.\n\n2. 위치 기록\n기록은 사용자가 직접 시작하고 앱 또는 알림에서 종료할 수 있습니다. 화면이 꺼지거나 다른 앱을 사용하는 동안에도 포그라운드 서비스가 위치를 처리합니다. 재부팅·업데이트 후 자동 재개는 별도로 동의하고 정확한 위치·항상 허용·알림 권한을 허용한 경우에만 사용하며, 재부팅 또는 업데이트 전 기록이 진행 중이었을 때 앱이 닫혀 있거나 사용 중이 아닐 때에도 위치를 수집합니다. 자동 재개를 끄거나 기록을 종료하거나 권한을 철회할 수 있습니다.\n\n3. 저장 및 보유\n원본 GPS 좌표, 시각 및 이동 경로는 기기 내부 앱 전용 SQLite에 저장되며 클라우드 지도 백업으로 전송하지 않습니다. 앱 데이터 삭제 또는 제거 시 로컬 기록은 삭제됩니다. Android 자동 백업은 꺼져 있습니다. 별도 백업 동의 시 해금된 5m 지도 셀 식별자만 Firebase Cloud Firestore 서울 리전에 UID별로 보관합니다. 새 백업 설정에는 Google 연결이 필요하며 이전 익명 계정 백업은 연결하기 전까지 기존 UID에 귀속됩니다. 백업 끄기와 서버 백업 삭제는 별개이며, 서버 백업은 이용자가 삭제할 때까지 보유합니다.\n\n4. 외부 서비스\nFirebase Authentication: 인증 및 Google 계정 연결. Firebase Cloud Firestore: 선택적 해금 지도 셀 백업. OpenStreetMap 기반 지도 공급자: 지도 타일 요청 과정에서 IP, 요청 영역, 접속 시각 처리 가능. 광고·분석 목적으로 위치를 수집하지 않습니다.\n\n5. 이용자의 선택\nAndroid 설정에서 위치 및 알림 권한을 철회할 수 있고, 앱에서 기록·자동 재개·클라우드 백업을 끄거나 계정 및 클라우드 데이터 삭제를 요청할 수 있습니다. 서버 백업 삭제와 기기 내부 기록 삭제는 별개입니다.\n\n6. 문의\nheadjin486@gmail.com</string>
+     <string name="brand_tagline">내가 걸어온 길, 나만의 지도가 되다.</string>\n    <string name="dashboard_menu">앱 메뉴</string>
+     <string name="dashboard_footsteps">👣 나의 발자취</string>
+     <string name="dashboard_earth_percent">지구 전체 지도 대비 %1$s</string>
+@@ -51,18 +51,18 @@
+     <string name="dashboard_recording">● 기록 중</string>
+     <string name="dashboard_starting">● 시작 중…</string>
+     <string name="dashboard_stopped">● 기록 중지</string>
+-    <string name="resume_title">재부팅 후 자동 기록</string>
++    <string name="resume_title">재부팅·업데이트 후 자동 기록</string>
+     <string name="resume_off">상태: 꺼짐</string>
+     <string name="resume_needs_location">상태: 정확한 위치 및 항상 허용 권한 필요</string>
+     <string name="resume_needs_notification">상태: 기록 알림 허용 필요</string>
+     <string name="resume_needs_location_services">상태: 휴대전화 위치 기능 켜기 필요</string>
+-    <string name="resume_ready">상태: 활성화됨. 기록 중 재부팅하면 자동 재개합니다.</string>
+-    <string name="resume_disclosure">MY EARTH는 재부팅 후 자동 기록 재개를 위해 앱이 닫혀 있거나 사용 중이 아닐 때에도 위치 데이터(GPS 위도·경도, 정확도, 측정 시각)를 수집합니다. 자동 재개에 별도로 동의하고 위치 권한을 항상 허용한 경우, 재부팅 전에 사용자가 시작한 기록이 계속되는 동안에만 위치를 기록합니다. 원본 GPS와 이동 경로는 기기 내부에 저장되며 광고·분석에는 사용하지 않습니다. 알림이 표시되며 앱이나 알림에서 기록을 종료할 수 있습니다. 동의하지 않아도 기존 수동 기록은 이용할 수 있습니다.</string>
++    <string name="resume_ready">상태: 활성화됨. 기록 중 재부팅하거나 앱을 업데이트하면 자동 재개합니다.</string>
++    <string name="resume_disclosure">MY EARTH는 재부팅·업데이트 후 자동 기록 재개를 위해 앱이 닫혀 있거나 사용 중이 아닐 때에도 위치 데이터(GPS 위도·경도, 정확도, 측정 시각)를 수집합니다. 자동 재개에 별도로 동의하고 위치 권한을 항상 허용한 경우, 재부팅 또는 앱 업데이트 전에 사용자가 시작한 기록이 계속되는 동안에만 위치를 기록합니다. 원본 GPS와 이동 경로는 기기 내부에 저장되며 광고·분석에는 사용하지 않습니다. 알림이 표시되며 앱이나 알림에서 기록을 종료할 수 있습니다. 동의하지 않아도 기존 수동 기록은 이용할 수 있습니다.</string>
+     <string name="resume_accept">동의하고 자동 재개 켜기</string>
+     <string name="resume_disable">자동 재개 끄기</string>
+     <string name="resume_settings">설정 열기</string>
+     <string name="resume_allow_always">항상 허용</string>
+-    <string name="resume_permission_instructions">앱 정보 → 권한 → 위치에서 정확한 위치를 켜고 ‘%1$s’을 선택하세요. 알림도 허용해야 재부팅 후 자동 재개할 수 있습니다. 이미 허용했다면 설정을 닫으면 됩니다.</string>
++    <string name="resume_permission_instructions">앱 정보 → 권한 → 위치에서 정확한 위치를 켜고 ‘%1$s’을 선택하세요. 알림도 허용해야 재부팅·업데이트 후 자동 재개할 수 있습니다. 이미 허용했다면 설정을 닫으면 됩니다.</string>
+     <string name="resume_paused">● 기록 재개 필요</string>
+     <string name="resume_reminder_title">MY EARTH 기록이 일시 중지되었습니다</string>
+     <string name="resume_reminder_body">앱을 열어 기록을 다시 시작하고 위치 및 알림 권한을 확인해 주세요.</string>
+@@ -75,7 +75,7 @@
+     <string name="setup_backup_body">기기가 바뀌어도 해금한 지도를 보관하세요.</string>
+     <string name="setup_location">위치 권한</string>
+     <string name="setup_location_body">발자취 기록을 위해 정확한 위치를 허용하세요.</string>
+-    <string name="setup_resume">재부팅 후 자동 재개</string>
++    <string name="setup_resume">재부팅·업데이트 후 자동 재개</string>
+     <string name="setup_resume_body">스마트폰을 다시 켜도 기록을 이어가세요.</string>
+     <string name="setup_finish">나의 지도 열기</string>
+     <string name="setup_skip_note">선택 설정은 나중에 할 수 있어요. 기록은 기록 시작을 눌러야 시작됩니다.</string>
+@@ -219,4 +219,5 @@
+     <string name="delete_chunks_error">클라우드 백업 삭제가 완료되지 않아 계정은 삭제하지 않았습니다. 다시 시도해 주세요. 상세: %1$s</string>
+     <string name="delete_process_error">클라우드 백업 삭제 처리 중 오류가 발생해 계정은 삭제하지 않았습니다. 상세: %1$s</string>
+     <string name="delete_query_error">클라우드 백업을 확인하지 못해 계정은 삭제하지 않았습니다. 네트워크 연결 후 다시 시도해 주세요. 상세: %1$s</string>
++    <string name="dashboard_area_label">공개 면적</string>
+ </resources>
+\ No newline at end of file
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 976435e..44ebfca 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -43,7 +43,7 @@
+     <string name="save">Save</string>
+     <string name="nickname_invalid">Use 2–12 letters, numbers, or underscores.</string>
+     <string name="privacy_title">MY EARTH Privacy Notice</string>
+-    <string name="privacy_body">MY EARTH Privacy Policy (0.10.56)\nOperator and inquiries: MY EARTH · headjin486@gmail.com\n\n1. Data and purpose\nWhen you start recording, GPS latitude, longitude, accuracy and time are processed to show your position, reveal visited map areas and calculate recording statistics. Firebase Authentication supports anonymous IDs and optional Google account linking and recovery.\n\n2. Location recording\nYou start recording yourself and can stop in the app or notification. The foreground service records while the screen is off or another app is open. Optional reboot auto-resume collects location even when the app is closed or not in use, only if you separately consent, allow precise and background location and notifications, and recording was active before reboot. Disable auto-resume, stop recording or revoke permissions at any time.\n\n3. Storage and retention\nRaw GPS coordinates, timestamps and routes stay in app-private SQLite and are not sent to the cloud map backup. Clearing app data or uninstalling deletes local records. Android automatic backup is disabled. Only unlocked 5 m map cell IDs are stored in Firebase Cloud Firestore\'s Seoul region by UID, when you separately opt in to backup. New backup setup requires Google linking; older anonymous backups remain tied to their existing UID until linked. Disabling backup does not delete existing cloud data; it is retained until you request deletion.\n\n4. External services\nFirebase Authentication: authentication and account linking. Cloud Firestore: optional cell backup. OpenStreetMap-based tile provider: IP address, requested tile areas and access times may be processed for map display. Location is not collected for advertising or analytics.\n\n5. Your choices\nRevoke permissions in Android settings; stop recording or disable auto-resume and backup in the app. You may request deletion of your account and cloud data. Local history and cloud backups are separate.\n\n6. Contact\nheadjin486@gmail.com</string>
++    <string name="privacy_body">MY EARTH Privacy Policy (0.10.57)\nOperator and inquiries: MY EARTH · headjin486@gmail.com\n\n1. Data and purpose\nWhen you start recording, GPS latitude, longitude, accuracy and time are processed to show your position, reveal visited map areas and calculate recording statistics. Firebase Authentication supports anonymous IDs and optional Google account linking and recovery.\n\n2. Location recording\nYou start recording yourself and can stop in the app or notification. The foreground service records while the screen is off or another app is open. Optional reboot or app-update auto-resume collects location even when the app is closed or not in use, only if you separately consent, allow precise and background location and notifications, and recording was active before reboot or update. Disable auto-resume, stop recording or revoke permissions at any time.\n\n3. Storage and retention\nRaw GPS coordinates, timestamps and routes stay in app-private SQLite and are not sent to the cloud map backup. Clearing app data or uninstalling deletes local records. Android automatic backup is disabled. Only unlocked 5 m map cell IDs are stored in Firebase Cloud Firestore\'s Seoul region by UID, when you separately opt in to backup. New backup setup requires Google linking; older anonymous backups remain tied to their existing UID until linked. Disabling backup does not delete existing cloud data; it is retained until you request deletion.\n\n4. External services\nFirebase Authentication: authentication and account linking. Cloud Firestore: optional cell backup. OpenStreetMap-based tile provider: IP address, requested tile areas and access times may be processed for map display. Location is not collected for advertising or analytics.\n\n5. Your choices\nRevoke permissions in Android settings; stop recording or disable auto-resume and backup in the app. You may request deletion of your account and cloud data. Local history and cloud backups are separate.\n\n6. Contact\nheadjin486@gmail.com</string>
+     <string name="brand_tagline">YOUR FOOTSTEPS. YOUR WORLD.</string>\n    <string name="dashboard_menu">App menu</string>
+     <string name="dashboard_footsteps">👣 My footsteps</string>
+     <string name="dashboard_earth_percent">Earth map share: %1$s</string>
+@@ -51,18 +51,18 @@
+     <string name="dashboard_recording">● Recording</string>
+     <string name="dashboard_starting">● Starting…</string>
+     <string name="dashboard_stopped">● Stopped</string>
+-    <string name="resume_title">Resume recording after reboot</string>
++    <string name="resume_title">Resume recording after reboot or update</string>
+     <string name="resume_off">Status: off</string>
+     <string name="resume_needs_location">Status: precise and always-allow location permissions are needed</string>
+     <string name="resume_needs_notification">Status: recording notifications must be allowed</string>
+     <string name="resume_needs_location_services">Status: turn on device location</string>
+-    <string name="resume_ready">Status: enabled. Recording resumes after a reboot if it was active.</string>
+-    <string name="resume_disclosure">MY EARTH collects location data (GPS latitude, longitude, accuracy and measurement time) to resume your footstep recording after a device reboot even when the app is closed or not in use. If you explicitly enable this feature and allow background location, recording resumes only if you had started it before rebooting and had not stopped it. Raw GPS and routes stay on your device and are not used for ads or analytics. A recording notification is shown; you can stop in the app or notification. You can keep using manual recording without enabling this feature.</string>
++    <string name="resume_ready">Status: enabled. Recording resumes after a reboot or app update if it was active.</string>
++    <string name="resume_disclosure">MY EARTH collects location data (GPS latitude, longitude, accuracy and measurement time) to resume your footstep recording after a device reboot or app update even when the app is closed or not in use. If you explicitly enable this feature and allow background location, recording resumes only if you had started it before rebooting or updating and had not stopped it. Raw GPS and routes stay on your device and are not used for ads or analytics. A recording notification is shown; you can stop in the app or notification. You can keep using manual recording without enabling this feature.</string>
+     <string name="resume_accept">Agree and enable auto-resume</string>
+     <string name="resume_disable">Disable auto-resume</string>
+     <string name="resume_settings">Open settings</string>
+     <string name="resume_allow_always">Allow all the time</string>
+-    <string name="resume_permission_instructions">In app info → Permissions → Location, enable precise location and select ‘%1$s’. Allow notifications as well so recording can resume after reboot. If already allowed, close settings.</string>
++    <string name="resume_permission_instructions">In app info → Permissions → Location, enable precise location and select ‘%1$s’. Allow notifications as well so recording can resume after reboot or update. If already allowed, close settings.</string>
+     <string name="resume_paused">● Recording needs resuming</string>
+     <string name="resume_reminder_title">MY EARTH recording is paused</string>
+     <string name="resume_reminder_body">Open the app to restart recording and check location and notification permissions.</string>
+@@ -219,4 +219,5 @@
+     <string name="delete_chunks_error">The cloud backup could not be deleted, so the account was not deleted. Retry. Details: %1$s</string>
+     <string name="delete_process_error">Cloud backup deletion failed; the account was not deleted. Details: %1$s</string>
+     <string name="delete_query_error">Could not check cloud backup; account not deleted. Reconnect and retry. Details: %1$s</string>
++    <string name="dashboard_area_label">Revealed area</string>
+ </resources>
+\ No newline at end of file
+diff --git a/scripts/verify-play-release-policy.py b/scripts/verify-play-release-policy.py
+index 48e16ba..6e18b5c 100644
+--- a/scripts/verify-play-release-policy.py
++++ b/scripts/verify-play-release-policy.py
+@@ -12,11 +12,11 @@ for item in ("menu_profile", "menu_account", "menu_location", "language", "priva
+ assert "showAccountAndBackup()" in menu and "showLanguageDialog(firstLaunch = false)" in menu
+ account = activity[activity.index("private fun showAccountAndBackup()"):activity.index("private fun styleActionButton(")]
+ assert account.index("R.string.account_connect") < account.index("R.string.backup_enabled") < account.index("R.string.backup_now") < account.index("R.string.account_restore") < account.index("R.string.account_management")
+-assert "if (googleConnected()) confirmCloudBackupOptIn()" in account
++assert "confirmCloudBackupOptIn { showAccountAndBackup() }" in account
+ assert "R.string.account_delete) to { confirmAccountDeletion() }" in account
+ assert "FirebaseBackupManager.setEnabled(this, true)" not in account
+ assert "options[which].second()" in activity and "dialog.dismiss()" in activity
+-assert "accountToolsColumn.addView(timelineButton" in activity
++assert "recordToolsColumn.addView(timelineButton" in activity
+ assert "TimelineActivity::class.java" in activity
+ assert "BadgeManager" not in activity
+ assert 'android:name=".TimelineActivity" android:exported="false"' in manifest
+@@ -34,7 +34,7 @@ assert "headjin486@gmail.com" in manager
+ assert "FirebaseBackupManager.setEnabled(this@MainActivity, false)" in activity
+ assert "R.string.delete_failed" in activity
+ # Explicit cloud-backup consent must remain separate from Google account linking.
+-consent_start = activity.index("private fun confirmCloudBackupOptIn()")
++consent_start = activity.index("private fun confirmCloudBackupOptIn(")
+ consent_end = activity.index("private fun startGoogleRecoveryFlow(", consent_start)
+ consent = activity[consent_start:consent_end]
+ assert '.setPositiveButton(R.string.setup_backup_accept)' in consent
+@@ -53,8 +53,8 @@ assert restore.index("FirebaseBackupManager.setEnabled(this, false)") < restore.
+ 
+ 
+ assert 'collection("exploration_backups").document(user.uid).collection("chunks")' in manager
+-assert 'versionCode = 109' in gradle
+-assert 'versionName = "0.10.56"' in gradle
++assert 'versionCode = 110' in gradle
++assert 'versionName = "0.10.57"' in gradle
+ assert 'isMinifyEnabled = true' in gradle
+ assert 'isShrinkResources = true' in gradle
+ assert 'proguard-android-optimize.txt' in gradle
+@@ -64,11 +64,13 @@ assert "RECEIVE_BOOT_COMPLETED" in manifest
+ assert "POST_NOTIFICATIONS" in manifest
+ assert 'android:name=".RecordingBootReceiver" android:exported="false"' in manifest
+ assert "android.intent.action.BOOT_COMPLETED" in manifest
++assert "android.intent.action.MY_PACKAGE_REPLACED" in manifest
+ resume = Path("app/src/main/java/com/earthunlock/app/RecordingResume.kt").read_text(encoding="utf-8")
+ service = Path("app/src/main/java/com/earthunlock/app/LocationTrackingService.kt").read_text(encoding="utf-8")
+ strings = Path("app/src/main/res/values-ko/strings.xml").read_text(encoding="utf-8")
+ assert 'getBoolean(ENABLED, false)' in resume
+ assert 'requested(context) && enabled(context)' in resume
++assert 'Intent.ACTION_MY_PACKAGE_REPLACED' in resume
+ assert 'fineLocation(context) && backgroundLocation(context)' in resume
+ assert 'notificationsVisible(context) && locationEnabled(context)' in resume
+ assert 'RecordingResume.setRequested(this, false)' in service
+diff --git a/scripts/verify-timeline.py b/scripts/verify-timeline.py
+index 02f71e3..238ac24 100644
+--- a/scripts/verify-timeline.py
++++ b/scripts/verify-timeline.py
+@@ -9,8 +9,12 @@ service = (src / "LocationTrackingService.kt").read_text()
+ assert 'SQLiteOpenHelper(context, "earth_explorer.db", null, 7)' in store
+ assert 'ALTER TABLE points ADD COLUMN new_area_m2 REAL' in store
+ assert 'UPDATE points SET new_area_m2 = ? WHERE _id = ?' in store
+-assert 'accountToolsColumn.addView(timelineButton' in activity
+-assert 'accountToolsColumn.addView(accountBackupButton' in activity
++assert 'recordToolsColumn.addView(timelineButton' in activity
++assert 'recordToolsColumn.addView(recordActionButton' in activity
++assert 'accountBackupButton' not in activity
++assert 'TimelineViewportScroll' in timeline
++assert 'compactWide' in timeline
++assert 'available - (body.measuredHeight - route.measuredHeight)' in timeline
+ assert not (src/'BadgeManager.kt').exists()
+ assert 'BadgeManager' not in activity and 'BadgeManager' not in service
+ assert 'store.recordAndReveal(point, 12.0)' in service

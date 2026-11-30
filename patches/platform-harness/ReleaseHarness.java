@@ -83,7 +83,7 @@ public final class ReleaseHarness extends Instrumentation {
                 }
                 result.putString("stream","\nPASS: actual 0.10.54 historical and newly recorded daily area snapshot saved\n");
             } else if ("verifyPolish".equals(mode)) {
-                require("0.10.55".equals(version) || "0.10.56".equals(version),"direct upgrade version mismatch");
+                require("0.10.55".equals(version) || "0.10.56".equals(version) || "0.10.57".equals(version),"direct upgrade version mismatch");
                 try(SQLiteOpenHelper st=open()){
                     check(st,"polish");
                     require(st.getReadableDatabase().getVersion()==7,"Timeline UI must not migrate the database");
@@ -102,12 +102,12 @@ public final class ReleaseHarness extends Instrumentation {
                 verifyResources();
                 result.putString("stream","\nPASS: actual signed upgrade history, distance, area, all daily contributions and segment boundaries, account settings and schema preserved\n");
             } else if ("previewKo".equals(mode) || "previewEn".equals(mode)) {
-                require("0.10.56".equals(version),"preview version mismatch");
+                require("0.10.57".equals(version),"preview version mismatch");
                 require(ctx.getSharedPreferences("app_settings",Context.MODE_PRIVATE).edit()
                     .putString("app_language","previewKo".equals(mode)?"ko":"en").commit(),"Test language switch failed");
                 result.putString("stream","\nPASS: isolated preview language preference set\n");
             } else if ("verifyFreshSkip".equals(mode)) {
-                require("0.10.56".equals(version),"fresh version mismatch");
+                require("0.10.57".equals(version),"fresh version mismatch");
                 require("complete".equals(ctx.getSharedPreferences("my_earth_first_run",Context.MODE_PRIVATE)
                     .getString("setup_state_v1","")), "Skipped setup must be persisted");
                 require(!ctx.getSharedPreferences("my_earth_recording_resume",Context.MODE_PRIVATE)
@@ -120,7 +120,7 @@ public final class ReleaseHarness extends Instrumentation {
                     .getBoolean("location_disclosure_accepted_v1",false), "Skipped location was consented");
                 result.putString("stream","\nPASS: all skipped setup options remain off; setup completion persists\n");
             } else if ("verifyDenied".equals(mode)) {
-                require("0.10.56".equals(version),"denied version mismatch");
+                require("0.10.57".equals(version),"denied version mismatch");
                 require(!ctx.getSharedPreferences("my_earth_recording_resume",Context.MODE_PRIVATE)
                     .getBoolean("boot_resume_opt_in_v1",false),"Denied permission enabled auto-resume without consent");
                 require(!ctx.getSharedPreferences("my_earth_recording_resume",Context.MODE_PRIVATE)
@@ -129,7 +129,7 @@ public final class ReleaseHarness extends Instrumentation {
                     "Denied location was unexpectedly granted");
                 result.putString("stream","\nPASS: denied location leaves reboot opt-in and recording off\n");
             } else if ("verifyFreshSetup".equals(mode)) {
-                require("0.10.56".equals(version),"fresh setup version mismatch");
+                require("0.10.57".equals(version),"fresh setup version mismatch");
                 require("complete".equals(ctx.getSharedPreferences("my_earth_first_run",Context.MODE_PRIVATE)
                     .getString("setup_state_v1","")), "Setup completion missing");
                 require(ctx.getSharedPreferences("my_earth_recording_resume",Context.MODE_PRIVATE)
@@ -145,8 +145,19 @@ public final class ReleaseHarness extends Instrumentation {
                 require(ctx.checkSelfPermission(android.Manifest.permission.ACCESS_BACKGROUND_LOCATION)
                     == PackageManager.PERMISSION_GRANTED,"Background permission missing");
                 result.putString("stream","\nPASS: actual onboarding permissions and explicit consent persisted without starting recording\n");
+            } else if ("verifyUpdateFix".equals(mode)) {
+                require("0.10.57".equals(version),"live update test version mismatch");
+                try (SQLiteOpenHelper st = open()) {
+                    try (Cursor c=st.getReadableDatabase().rawQuery("SELECT COUNT(*) FROM points WHERE lat BETWEEN 36.2504 AND 36.2508 AND lon BETWEEN 128.4704 AND 128.4708",null)) {
+                        require(c.moveToFirst() && c.getInt(0)>0,"No fresh fix persisted after package replacement");
+                    }
+                }
+                SharedPreferences pref=ctx.getSharedPreferences("my_earth_recording_resume",Context.MODE_PRIVATE);
+                require(!pref.getBoolean("recording_requested",true),"Explicit stop not persisted");
+                require(pref.getBoolean("boot_resume_opt_in_v1",false),"Opt-in lost");
+                result.putString("stream","\nPASS: real upgrade persisted new GPS fix and explicit stop\n");
             } else if ("verifyRebootFix".equals(mode)) {
-                require("0.10.56".equals(version),"reboot test version mismatch");
+                require("0.10.57".equals(version),"reboot test version mismatch");
                 verifyRebootFix();
                 result.putString("stream","\nPASS: fresh GPS fix persisted after real reboot; stopped recording intent is false\n");
             } else throw new IllegalArgumentException("Unknown mode "+mode);

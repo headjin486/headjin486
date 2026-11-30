@@ -2,7 +2,7 @@ name: MY EARTH Android Build
 
 on:
   push:
-    branches: [my-earth-v1056-japanese-settings]
+    branches: [my-earth-v1057-adaptive-dashboard]
     paths:
       - 'EarthExplorerAndroid_MVP_v0.7.4_Source.zip'
       - '.github/workflows/earth-unlock-build.yml'
@@ -14,7 +14,7 @@ permissions:
   contents: read
   actions: read
 
-# MY EARTH release pipeline: source ZIP + ordered patches; release candidate v0.10.56
+# MY EARTH release pipeline: source ZIP + ordered patches; release candidate v0.10.57
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -231,6 +231,8 @@ jobs:
         run: python patches/apply_v1055_timeline_polish.py source
       - name: Apply v0.10.56 Japanese language, settings and timeline
         run: python patches/apply_v1056_japanese_settings.py source
+      - name: Apply v0.10.57 responsive vertical timeline and compact dashboard
+        run: python patches/apply_v1057_adaptive_dashboard.py source
       - name: Verify complete localization and consent UI
         working-directory: source
         run: python scripts/verify-v1056.py
@@ -250,8 +252,8 @@ jobs:
           grep -F 'applicationId = "com.earthunlock.app"' "$GRADLE"
           grep -F 'compileSdk = 36' "$GRADLE"
           grep -F 'targetSdk = 36' "$GRADLE"
-          grep -F 'versionCode = 109' "$GRADLE"
-          grep -F 'versionName = "0.10.56"' "$GRADLE"
+          grep -F 'versionCode = 110' "$GRADLE"
+          grep -F 'versionName = "0.10.57"' "$GRADLE"
           grep -F 'android:foregroundServiceType="location"' "$MANIFEST"
           grep -F 'android:usesCleartextTraffic="false"' "$MANIFEST"
           grep -F 'android.permission.ACCESS_BACKGROUND_LOCATION' "$MANIFEST"
@@ -340,10 +342,17 @@ jobs:
           run-id: 46420110085
           github-token: ${{ github.token }}
           path: previous-1055
+      - name: Download exact signed 0.10.56 APK for live update regression
+        uses: actions/download-artifact@v4
+        with:
+          name: MY-EARTH-signed-APK
+          run-id: 46430826813
+          github-token: ${{ github.token }}
+          path: previous-1056
       - name: Stage exact signed candidate APK
         run: |
-          mkdir -p candidate-1056
-          cp source/app/build/outputs/apk/release/app-release.apk candidate-1056/app-release.apk
+          mkdir -p candidate-1057
+          cp source/app/build/outputs/apk/release/app-release.apk candidate-1057/app-release.apk
       - name: Compile isolated Android platform-only regression harness
         env:
           ANDROID_SIGNING_BUNDLE: ${{ secrets.ANDROID_SIGNING_BUNDLE }}
@@ -371,13 +380,14 @@ jobs:
               subprocess.run([os.environ['BT']+'/apksigner','sign','--ks',str(key),'--ks-key-alias',values['keyAlias'],'--ks-pass','env:HARNESS_STORE_PW','--key-pass','env:HARNESS_KEY_PW','--out','platform-test.apk','aligned-harness.apk'],env=env,check=True)
           PY
           "$BT/apksigner" verify platform-test.apk
-          "$BT/apksigner" verify candidate-1056/app-release.apk
+          "$BT/apksigner" verify candidate-1057/app-release.apk
           "$BT/apksigner" verify previous-1053/app-release.apk
           "$BT/apksigner" verify previous-1054/app-release.apk
           "$BT/apksigner" verify previous-1055/app-release.apk
+          "$BT/apksigner" verify previous-1056/app-release.apk
           echo 'Isolated platform harness compiled and signed'
-      - name: Android 16 signed 0.10.55 to 0.10.56 upgrade, localized UI and existing regression
-        timeout-minutes: 25
+      - name: Android 16 signed update, adaptive timeline and existing regression
+        timeout-minutes: 35
         run: bash patches/platform-harness/smoke.sh
       - name: Capture first-run UI test screenshot
         if: always()
@@ -385,8 +395,8 @@ jobs:
         with:
           name: MY-EARTH-onboarding-test
           path: |
-            onboarding-1056.png
-            onboarding-1056-ja.png
+            onboarding-1057.png
+            onboarding-1057-ja.png
           if-no-files-found: warn
           retention-days: 30
       - name: Capture timeline UI test screenshot
@@ -395,10 +405,15 @@ jobs:
         with:
           name: MY-EARTH-timeline-test
           path: |
-            timeline-1056.png
-            timeline-1056-ko.png
-            timeline-1056-ja.png
-            settings-1056-ja.png
-            account-1056-ja.png
+            timeline-1057.png
+            timeline-1057-ko.png
+            timeline-1057-ja.png
+            settings-1057-ja.png
+            account-1057-ja.png
+            dashboard-1057.png
+            dashboard-1057-wide.png
+            timeline-1057-wide.png
+            timeline-1057-wide-six-weeks.png
+            account-1057-en.png
           if-no-files-found: warn
           retention-days: 30
