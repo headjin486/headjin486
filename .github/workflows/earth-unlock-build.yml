@@ -2,7 +2,7 @@ name: MY EARTH Android Build
 
 on:
   push:
-    branches: [my-earth-v1054-timeline]
+    branches: [my-earth-v1055-timeline-polish]
     paths:
       - 'EarthExplorerAndroid_MVP_v0.7.4_Source.zip'
       - '.github/workflows/earth-unlock-build.yml'
@@ -14,7 +14,7 @@ permissions:
   contents: read
   actions: read
 
-# MY EARTH release pipeline: source ZIP + ordered patches; release candidate v0.10.54
+# MY EARTH release pipeline: source ZIP + ordered patches; release candidate v0.10.55
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -227,6 +227,8 @@ jobs:
         run: python patches/apply_v1053_first_run_setup.py source
       - name: Apply v0.10.54 personal timeline and additive migration
         run: python patches/apply_v1054_timeline.py source
+      - name: Apply v0.10.55 compact and accessible timeline presentation
+        run: python patches/apply_v1055_timeline_polish.py source
       - name: Verify timeline static safeguards
         working-directory: source
         run: python scripts/verify-timeline.py
@@ -243,8 +245,8 @@ jobs:
           grep -F 'applicationId = "com.earthunlock.app"' "$GRADLE"
           grep -F 'compileSdk = 36' "$GRADLE"
           grep -F 'targetSdk = 36' "$GRADLE"
-          grep -F 'versionCode = 107' "$GRADLE"
-          grep -F 'versionName = "0.10.54"' "$GRADLE"
+          grep -F 'versionCode = 108' "$GRADLE"
+          grep -F 'versionName = "0.10.55"' "$GRADLE"
           grep -F 'android:foregroundServiceType="location"' "$MANIFEST"
           grep -F 'android:usesCleartextTraffic="false"' "$MANIFEST"
           grep -F 'android.permission.ACCESS_BACKGROUND_LOCATION' "$MANIFEST"
@@ -319,10 +321,17 @@ jobs:
           run-id: 46262652710
           github-token: ${{ github.token }}
           path: previous-1053
+      - name: Download exact signed 0.10.54 APK for direct timeline upgrade regression
+        uses: actions/download-artifact@v4
+        with:
+          name: MY-EARTH-signed-APK
+          run-id: 46399304904
+          github-token: ${{ github.token }}
+          path: previous-1054
       - name: Stage exact signed candidate APK
         run: |
-          mkdir -p candidate-1054
-          cp source/app/build/outputs/apk/release/app-release.apk candidate-1054/app-release.apk
+          mkdir -p candidate-1055
+          cp source/app/build/outputs/apk/release/app-release.apk candidate-1055/app-release.apk
       - name: Compile isolated Android platform-only regression harness
         env:
           ANDROID_SIGNING_BUNDLE: ${{ secrets.ANDROID_SIGNING_BUNDLE }}
@@ -350,10 +359,11 @@ jobs:
               subprocess.run([os.environ['BT']+'/apksigner','sign','--ks',str(key),'--ks-key-alias',values['keyAlias'],'--ks-pass','env:HARNESS_STORE_PW','--key-pass','env:HARNESS_KEY_PW','--out','platform-test.apk','aligned-harness.apk'],env=env,check=True)
           PY
           "$BT/apksigner" verify platform-test.apk
-          "$BT/apksigner" verify candidate-1054/app-release.apk
+          "$BT/apksigner" verify candidate-1055/app-release.apk
           "$BT/apksigner" verify previous-1053/app-release.apk
+          "$BT/apksigner" verify previous-1054/app-release.apk
           echo 'Isolated platform harness compiled and signed'
-      - name: Android 16 signed upgrade, storage, reboot and first-run regression
+      - name: Android 16 signed 0.10.54 to 0.10.55 upgrade, timeline UI and existing regression
         timeout-minutes: 25
         run: bash patches/platform-harness/smoke.sh
       - name: Capture first-run UI test screenshot
@@ -369,6 +379,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: MY-EARTH-timeline-test
-          path: timeline-1054.png
+          path: |
+            timeline-1055.png
+            timeline-1055-ko.png
           if-no-files-found: warn
           retention-days: 30

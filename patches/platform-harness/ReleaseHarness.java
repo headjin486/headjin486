@@ -74,8 +74,40 @@ public final class ReleaseHarness extends Instrumentation {
                 verifyNewSegment();
                 verifyTimelineStorage();
                 result.putString("stream","\nPASS: existing GPS records, explored cells, area/distance, transaction rollback, OAuth resources, contour topology no artificial gap after reboot, and timeline migration/first reveal area\n");
+            } else if ("snapshot1054".equals(mode)) {
+                require("0.10.54".equals(version),"snapshot version mismatch");
+                try(SQLiteOpenHelper st=open()){
+                    save(st,"polish");
+                    require(st.getReadableDatabase().getVersion()==7,"Unexpected timeline schema");
+                    require(fixture.edit().putString("polish_daily",dailyFingerprint(st)).commit(),"Snapshot save failed");
+                }
+                result.putString("stream","\nPASS: actual 0.10.54 historical and newly recorded daily area snapshot saved\n");
+            } else if ("verifyPolish".equals(mode)) {
+                require("0.10.55".equals(version),"direct upgrade version mismatch");
+                try(SQLiteOpenHelper st=open()){
+                    check(st,"polish");
+                    require(st.getReadableDatabase().getVersion()==7,"Timeline UI must not migrate the database");
+                    require(dailyFingerprint(st).equals(fixture.getString("polish_daily","")),"Daily area/null/segment history changed");
+                }
+                require("complete".equals(ctx.getSharedPreferences("my_earth_first_run",Context.MODE_PRIVATE)
+                    .getString("setup_state_v1","")),"Existing install must not receive onboarding");
+                require("SmokeTest".equals(ctx.getSharedPreferences("earth_unlock_profile",Context.MODE_PRIVATE)
+                    .getString("nickname","")),"Existing nickname changed");
+                require("en".equals(ctx.getSharedPreferences("app_settings",Context.MODE_PRIVATE)
+                    .getString("app_language","")),"Existing language changed");
+                require(ctx.getSharedPreferences("my_earth_recording_resume",Context.MODE_PRIVATE)
+                    .getBoolean("boot_resume_opt_in_v1",false),"Existing auto-resume setting changed");
+                require(!ctx.getSharedPreferences("my_earth_cloud_backup",Context.MODE_PRIVATE)
+                    .getBoolean("enabled",false),"Backup enabled without consent");
+                verifyResources();
+                result.putString("stream","\nPASS: exact 0.10.54 to 0.10.55 history, distance, area, all daily contributions and segment boundaries, account settings and schema preserved\n");
+            } else if ("previewKo".equals(mode) || "previewEn".equals(mode)) {
+                require("0.10.55".equals(version),"preview version mismatch");
+                require(ctx.getSharedPreferences("app_settings",Context.MODE_PRIVATE).edit()
+                    .putString("app_language","previewKo".equals(mode)?"ko":"en").commit(),"Test language switch failed");
+                result.putString("stream","\nPASS: isolated preview language preference set\n");
             } else if ("verifyFreshSkip".equals(mode)) {
-                require("0.10.54".equals(version),"fresh version mismatch");
+                require("0.10.55".equals(version),"fresh version mismatch");
                 require("complete".equals(ctx.getSharedPreferences("my_earth_first_run",Context.MODE_PRIVATE)
                     .getString("setup_state_v1","")), "Skipped setup must be persisted");
                 require(!ctx.getSharedPreferences("my_earth_recording_resume",Context.MODE_PRIVATE)
@@ -88,7 +120,7 @@ public final class ReleaseHarness extends Instrumentation {
                     .getBoolean("location_disclosure_accepted_v1",false), "Skipped location was consented");
                 result.putString("stream","\nPASS: all skipped setup options remain off; setup completion persists\n");
             } else if ("verifyFreshSetup".equals(mode)) {
-                require("0.10.54".equals(version),"fresh setup version mismatch");
+                require("0.10.55".equals(version),"fresh setup version mismatch");
                 require("complete".equals(ctx.getSharedPreferences("my_earth_first_run",Context.MODE_PRIVATE)
                     .getString("setup_state_v1","")), "Setup completion missing");
                 require(ctx.getSharedPreferences("my_earth_recording_resume",Context.MODE_PRIVATE)
@@ -105,7 +137,7 @@ public final class ReleaseHarness extends Instrumentation {
                     == PackageManager.PERMISSION_GRANTED,"Background permission missing");
                 result.putString("stream","\nPASS: actual onboarding permissions and explicit consent persisted without starting recording\n");
             } else if ("verifyRebootFix".equals(mode)) {
-                require("0.10.54".equals(version),"reboot test version mismatch");
+                require("0.10.55".equals(version),"reboot test version mismatch");
                 verifyRebootFix();
                 result.putString("stream","\nPASS: fresh GPS fix persisted after real reboot; stopped recording intent is false\n");
             } else throw new IllegalArgumentException("Unknown mode "+mode);
@@ -139,6 +171,16 @@ public final class ReleaseHarness extends Instrumentation {
             while(c.moveToNext()) md.update((Double.doubleToLongBits(c.getDouble(0))+":"+Double.doubleToLongBits(c.getDouble(1))+":"+Float.floatToIntBits(c.getFloat(2))+":"+c.getLong(3)+"\n").getBytes(StandardCharsets.UTF_8));
         }
         StringBuilder b=new StringBuilder();for(byte v:md.digest()) b.append(String.format(Locale.US,"%02x",v&255));return b.toString();
+    }
+    private String dailyFingerprint(SQLiteOpenHelper st) throws Exception {
+        MessageDigest md=MessageDigest.getInstance("SHA-256");
+        try(Cursor c=st.getReadableDatabase().rawQuery(
+            "SELECT _id,starts_segment,new_area_m2 FROM points ORDER BY _id",null)){
+            while(c.moveToNext()) md.update((c.getLong(0)+":"+c.getInt(1)+":"+
+                (c.isNull(2)?"null":Long.toString(Double.doubleToLongBits(c.getDouble(2))))+"\n")
+                .getBytes(StandardCharsets.UTF_8));
+        }
+        return Arrays.toString(md.digest());
     }
     private void save(SQLiteOpenHelper s,String prefix) throws Exception {
         long cells=stat(s,"exploredCellCount").longValue();require(cells>0,"No explored cells");
