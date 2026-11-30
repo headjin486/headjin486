@@ -1,0 +1,982 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 7e1b532..c6d1a1c 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -24,8 +24,8 @@ android {
+         applicationId = "com.earthunlock.app"
+         minSdk = 26
+         targetSdk = 36
+-        versionCode = 110
+-        versionName = "0.10.57"
++        versionCode = 111
++        versionName = "0.10.58"
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+     testBuildType = "release"
+diff --git a/app/src/main/java/com/earthunlock/app/BrandDialog.kt b/app/src/main/java/com/earthunlock/app/BrandDialog.kt
+new file mode 100644
+index 0000000..b27d404
+--- /dev/null
++++ b/app/src/main/java/com/earthunlock/app/BrandDialog.kt
+@@ -0,0 +1,292 @@
++package com.earthunlock.app
++
++import android.app.Activity
++import android.app.Dialog
++import android.content.Context
++import android.content.DialogInterface
++import android.content.res.ColorStateList
++import android.graphics.Color
++import android.graphics.Typeface
++import android.graphics.drawable.ColorDrawable
++import android.graphics.drawable.GradientDrawable
++import android.graphics.drawable.RippleDrawable
++import android.view.Gravity
++import android.view.View
++import android.view.ViewGroup
++import android.view.Window
++import android.view.WindowManager
++import android.widget.Button
++import android.widget.LinearLayout
++import android.widget.PopupWindow
++import android.widget.ScrollView
++import android.widget.TextView
++
++/** App-owned MY EARTH surfaces. Native Android permission and Google UIs are never replaced. */
++internal object BrandUi {
++    val navy = Color.rgb(13, 25, 38)
++    val panel = Color.rgb(16, 31, 44)
++    val card = Color.rgb(27, 45, 58)
++    val border = Color.rgb(61, 80, 94)
++    val lime = Color.rgb(177, 235, 111)
++    val white = Color.rgb(242, 248, 251)
++    val muted = Color.rgb(188, 208, 219)
++    val danger = Color.rgb(255, 175, 171)
++
++    fun dp(context: Context, value: Int): Int =
++        (value * context.resources.displayMetrics.density + .5f).toInt()
++
++    fun shape(context: Context, fill: Int, radius: Int, stroke: Int = Color.TRANSPARENT) =
++        GradientDrawable().apply {
++            setColor(fill)
++            cornerRadius = dp(context, radius).toFloat()
++            if (stroke != Color.TRANSPARENT) setStroke(dp(context, 1), stroke)
++        }
++
++    fun surface(context: Context, fill: Int, radius: Int, stroke: Int = Color.TRANSPARENT) =
++        RippleDrawable(ColorStateList.valueOf(Color.argb(40, 255, 255, 255)),
++            shape(context, fill, radius, stroke), null)
++
++    fun label(context: Context, value: CharSequence, size: Float = 14f, color: Int = muted,
++              bold: Boolean = false) = TextView(context).apply {
++        text = value; textSize = size; setTextColor(color)
++        if (bold) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
++        setLineSpacing(dp(context, 2).toFloat(), 1f)
++    }
++
++    fun column(context: Context) = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
++
++    fun append(parent: LinearLayout, view: View, gap: Int = 8, width: Int = -1) {
++        parent.addView(view, LinearLayout.LayoutParams(width, -2).apply { topMargin = dp(parent.context, gap) })
++    }
++
++    fun section(context: Context) = column(context).apply {
++        background = shape(context, card, 16, border)
++        val pad = dp(context, 13); setPadding(pad, pad, pad, pad)
++    }
++
++    fun icon(context: Context, resId: Int, tint: Int, size: Int = 20) =
++        if (resId == 0) null else context.getDrawable(resId)?.mutate()?.apply {
++            setTint(tint)
++            setBounds(0, 0, dp(context, size), dp(context, size))
++        }
++
++    fun heading(context: Context, text: CharSequence, iconId: Int = 0, size: Float = 15f) =
++        label(context, text, size, white, true).apply {
++            val drawable = icon(context, iconId, lime)
++            setCompoundDrawablesRelative(drawable, null, null, null)
++            compoundDrawablePadding = dp(context, 9)
++            gravity = Gravity.CENTER_VERTICAL
++        }
++
++    fun status(context: Context, text: CharSequence, active: Boolean) =
++        label(context, text, 13f, if (active) lime else muted, true).apply {
++            background = shape(context, if (active) Color.rgb(40, 64, 47) else navy, 10)
++            val horizontal = dp(context, 9); val vertical = dp(context, 6)
++            setPadding(horizontal, vertical, horizontal, vertical)
++        }
++
++    fun button(context: Context, text: CharSequence, primary: Boolean = false,
++               iconId: Int = 0, selected: Boolean = false, dangerAction: Boolean = false,
++               row: Boolean = false, trailingCheck: Boolean = false): Button = Button(context).apply {
++        val tint = when {
++            dangerAction -> danger
++            primary -> navy
++            selected -> lime
++            else -> white
++        }
++        val fill = when {
++            primary -> lime
++            selected -> Color.rgb(40, 64, 47)
++            dangerAction -> Color.rgb(57, 39, 45)
++            row -> panel
++            else -> Color.rgb(37, 54, 69)
++        }
++        val stroke = when {
++            primary -> lime
++            selected -> lime
++            dangerAction -> Color.rgb(121, 70, 73)
++            else -> border
++        }
++        this.text = text; isAllCaps = false; textSize = 14f
++        setTextColor(tint); typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
++        minHeight = dp(context, 48); minimumHeight = dp(context, 48)
++        minWidth = 0; minimumWidth = 0
++        setPadding(dp(context, 12), dp(context, 9), dp(context, 12), dp(context, 9))
++        gravity = if (row || iconId != 0) Gravity.CENTER_VERTICAL or Gravity.START else Gravity.CENTER
++        backgroundTintList = null
++        background = surface(context, fill, 14, stroke)
++        stateListAnimator = null
++        val left = icon(context, iconId, tint)
++        val right = if (trailingCheck && selected) icon(context, R.drawable.ic_brand_check, tint) else null
++        setCompoundDrawablesRelative(left, null, right, null)
++        compoundDrawablePadding = dp(context, 9)
++        if (trailingCheck) isSelected = selected
++    }
++
++    data class MenuItem(val text: String, val icon: Int, val action: () -> Unit)
++
++    /** Focusable anchored menu with outside-tap/back dismissal and actual text buttons. */
++    fun popup(activity: Activity, anchor: View, items: List<MenuItem>) {
++        if (activity.isFinishing || activity.isDestroyed) return
++        val body = column(activity).apply {
++            background = shape(activity, panel, 18, border)
++            val padding = dp(activity, 9); setPadding(padding, padding, padding, padding)
++            clipToOutline = true
++        }
++        val width = dp(activity, (activity.resources.configuration.screenWidthDp - 24).coerceIn(220, 310))
++        val height = dp(activity, (activity.resources.configuration.screenHeightDp - 110).coerceAtLeast(160))
++        val scroll = ScrollView(activity).apply {
++            isFillViewport = false; isVerticalScrollBarEnabled = false
++            background = shape(activity, panel, 18, border); clipToOutline = true
++            addView(body)
++        }
++        val popup = PopupWindow(scroll, width, -2, true).apply {
++            isOutsideTouchable = true
++            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
++            elevation = dp(activity, 10).toFloat()
++        }
++        items.forEachIndexed { index, item ->
++            append(body, button(activity, item.text, iconId = item.icon, row = true).apply {
++                setOnClickListener { popup.dismiss(); if (!activity.isFinishing && !activity.isDestroyed) item.action() }
++            }, if (index == 0) 0 else 5)
++        }
++        scroll.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
++            View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.AT_MOST))
++        popup.height = scroll.measuredHeight
++        popup.showAsDropDown(anchor, 0, dp(activity, 6), Gravity.END)
++    }
++}
++
++/** A measured dark dialog with fixed title/actions and a scrollable content area. */
++internal class BrandDialog private constructor(
++    private val activity: Activity, title: CharSequence?, message: CharSequence?, custom: View?,
++    choices: Array<out CharSequence>?, selected: Int, choiceIcons: IntArray?,
++    choiceClick: ((DialogInterface, Int) -> Unit)?,
++    private val actions: List<Action>, headerIcon: Int, dangerAction: Boolean
++) : Dialog(activity, android.R.style.Theme_Material_Dialog_NoActionBar) {
++
++    internal data class Action(val which: Int, val label: CharSequence, val click: ((DialogInterface, Int) -> Unit)?)
++    private val actionButtons = mutableMapOf<Int, Button>()
++
++    init {
++        requestWindowFeature(Window.FEATURE_NO_TITLE)
++        val root = object : LinearLayout(activity) {
++            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
++                val cap = BrandUi.dp(activity, (activity.resources.configuration.screenHeightDp - 44).coerceAtLeast(180))
++                val mode = View.MeasureSpec.getMode(heightMeasureSpec)
++                val size = if (mode == View.MeasureSpec.UNSPECIFIED) cap else minOf(cap, View.MeasureSpec.getSize(heightMeasureSpec))
++                super.onMeasure(widthMeasureSpec, View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.AT_MOST))
++            }
++        }.apply {
++            orientation = LinearLayout.VERTICAL
++            background = BrandUi.shape(activity, BrandUi.panel, 24, BrandUi.border)
++            val pad = BrandUi.dp(activity, 18); setPadding(pad, pad, pad, pad)
++        }
++        if (title != null) BrandUi.append(root, BrandUi.heading(activity, title, headerIcon, 21f), 0)
++        val body = BrandUi.column(activity)
++        if (message != null) BrandUi.append(body, BrandUi.label(activity, message, 14f), 0)
++        custom?.let {
++            (it.parent as? ViewGroup)?.removeView(it)
++            BrandUi.append(body, it, if (message == null) 0 else 12)
++        }
++        if (choices != null) choices.forEachIndexed { index, value ->
++            val item = BrandUi.button(activity, value,
++                iconId = choiceIcons?.getOrNull(index) ?: 0,
++                selected = index == selected, row = true,
++                dangerAction = dangerAction && selected < 0,
++                trailingCheck = selected >= 0)
++            item.setOnClickListener {
++                // Preserve single-tap selection and existing consent semantics.
++                dismiss()
++                choiceClick?.invoke(this, index)
++            }
++            BrandUi.append(body, item, if (index == 0 && message == null) 0 else 6)
++        }
++        val scrolling = ScrollView(activity).apply {
++            isFillViewport = false
++            addView(body, ViewGroup.LayoutParams(-1, -2))
++        }
++        root.addView(scrolling, LinearLayout.LayoutParams(-1, 0, 1f).apply {
++            topMargin = BrandUi.dp(activity, 12); bottomMargin = BrandUi.dp(activity, 5)
++        })
++        // Fixed actions remain reachable even with long consent text, translations or large fonts.
++        actions.sortedBy { when (it.which) {
++            DialogInterface.BUTTON_POSITIVE -> 0
++            DialogInterface.BUTTON_NEUTRAL -> 1
++            else -> 2
++        }}.forEach { action ->
++            val button = BrandUi.button(activity, action.label,
++                primary = action.which == DialogInterface.BUTTON_POSITIVE && !dangerAction,
++                dangerAction = action.which == DialogInterface.BUTTON_POSITIVE && dangerAction)
++            actionButtons[action.which] = button
++            button.setOnClickListener {
++                dismiss()
++                action.click?.invoke(this, action.which)
++            }
++            BrandUi.append(root, button, 7)
++        }
++        setContentView(root)
++        window?.apply {
++            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
++            addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
++            setDimAmount(.62f)
++            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
++            decorView.setPadding(0, 0, 0, 0)
++        }
++    }
++
++    override fun onStart() {
++        super.onStart()
++        val width = BrandUi.dp(activity, (activity.resources.configuration.screenWidthDp - 32).coerceIn(220, 440))
++        window?.setLayout(width, WindowManager.LayoutParams.WRAP_CONTENT)
++    }
++
++    fun getButton(which: Int): Button = actionButtons.getValue(which)
++
++    internal class Builder(private val activity: Activity) {
++        private var title: CharSequence? = null
++        private var message: CharSequence? = null
++        private var custom: View? = null
++        private var choices: Array<out CharSequence>? = null
++        private var selected = -1
++        private var choiceIcons: IntArray? = null
++        private var choiceClick: ((DialogInterface, Int) -> Unit)? = null
++        private val actions = mutableListOf<Action>()
++        private var headerIcon = 0
++        private var dangerAction = false
++        private var cancel: ((DialogInterface) -> Unit)? = null
++
++        fun setTitle(value: Int) = setTitle(activity.getText(value))
++        fun setTitle(value: CharSequence) = apply { title = value }
++        fun setMessage(value: Int) = setMessage(activity.getText(value))
++        fun setMessage(value: CharSequence) = apply { message = value }
++        fun setView(view: View) = apply { custom = view }
++        fun setHeaderIcon(icon: Int) = apply { headerIcon = icon }
++        fun setDangerAction() = apply { dangerAction = true }
++        fun setItemIcons(icons: IntArray) = apply { choiceIcons = icons }
++        fun setItems(values: Array<out CharSequence>, click: (DialogInterface, Int) -> Unit) =
++            apply { choices = values; selected = -1; choiceClick = click }
++        fun setSingleChoiceItems(values: Array<out CharSequence>, which: Int, click: (DialogInterface, Int) -> Unit) =
++            apply { choices = values; selected = which; choiceClick = click }
++        private fun action(which: Int, text: CharSequence, click: ((DialogInterface, Int) -> Unit)?) =
++            apply { actions.removeAll { it.which == which }; actions.add(Action(which, text, click)) }
++        fun setPositiveButton(text: Int, click: ((DialogInterface, Int) -> Unit)?) =
++            setPositiveButton(activity.getText(text), click)
++        fun setPositiveButton(text: CharSequence, click: ((DialogInterface, Int) -> Unit)?) =
++            action(DialogInterface.BUTTON_POSITIVE, text, click)
++        fun setNegativeButton(text: Int, click: ((DialogInterface, Int) -> Unit)?) =
++            setNegativeButton(activity.getText(text), click)
++        fun setNegativeButton(text: CharSequence, click: ((DialogInterface, Int) -> Unit)?) =
++            action(DialogInterface.BUTTON_NEGATIVE, text, click)
++        fun setNeutralButton(text: Int, click: ((DialogInterface, Int) -> Unit)?) =
++            setNeutralButton(activity.getText(text), click)
++        fun setNeutralButton(text: CharSequence, click: ((DialogInterface, Int) -> Unit)?) =
++            action(DialogInterface.BUTTON_NEUTRAL, text, click)
++        fun setOnCancelListener(click: (DialogInterface) -> Unit) = apply { cancel = click }
++        fun create(): BrandDialog = BrandDialog(activity, title, message, custom, choices, selected,
++            choiceIcons, choiceClick, actions.toList(), headerIcon, dangerAction).also { dialog ->
++            cancel?.let { click -> dialog.setOnCancelListener { click(it) } }
++        }
++        fun show(): BrandDialog = create().also { it.show() }
++    }
++}
+diff --git a/app/src/main/java/com/earthunlock/app/MainActivity.kt b/app/src/main/java/com/earthunlock/app/MainActivity.kt
+index 257e75a..a1b50e5 100644
+--- a/app/src/main/java/com/earthunlock/app/MainActivity.kt
++++ b/app/src/main/java/com/earthunlock/app/MainActivity.kt
+@@ -2,7 +2,7 @@ package com.earthunlock.app
+ 
+ import android.Manifest
+ import android.app.Activity
+-import android.app.AlertDialog
++import android.content.DialogInterface
+ import android.content.BroadcastReceiver
+ import android.content.Context
+ import android.content.Intent
+@@ -527,8 +527,9 @@ class MainActivity : Activity() {
+             requestLocationPermissionForSetup()
+             return
+         }
+-        AlertDialog.Builder(this)
++        BrandDialog.Builder(this)
+             .setTitle(R.string.location_disclosure_title)
++            .setHeaderIcon(R.drawable.ic_brand_location)
+             .setMessage(R.string.setup_location_disclosure)
+             .setNegativeButton(android.R.string.cancel, null)
+             .setPositiveButton(R.string.setup_location_agree) { _, _ ->
+@@ -562,11 +563,16 @@ class MainActivity : Activity() {
+             setSingleLine(true)
+             hint = getString(R.string.nickname_hint)
+             setText(savedNickname())
++            setTextColor(BrandUi.white)
++            setHintTextColor(BrandUi.muted)
++            background = BrandUi.shape(this@MainActivity, BrandUi.navy, 12, BrandUi.border)
++            setPadding(dp(12), dp(12), dp(12), dp(12))
+             filters = arrayOf(android.text.InputFilter.LengthFilter(12))
+             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+         }
+-        val builder = AlertDialog.Builder(this)
++        val builder = BrandDialog.Builder(this)
+             .setTitle(getString(if (required) R.string.nickname_create_title else R.string.nickname_change_title))
++            .setHeaderIcon(R.drawable.ic_brand_profile)
+             .setMessage(R.string.nickname_message)
+             .setView(input)
+             .setPositiveButton(R.string.save, null)
+@@ -575,7 +581,7 @@ class MainActivity : Activity() {
+         dialog.setCancelable(!required)
+         dialog.setCanceledOnTouchOutside(!required)
+         dialog.setOnShowListener {
+-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
++            dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+                 val nickname = NicknameRules.normalize(input.text?.toString().orEmpty())
+                 if (!NicknameRules.isValid(nickname)) {
+                     input.error = getString(R.string.nickname_invalid)
+@@ -603,8 +609,9 @@ class MainActivity : Activity() {
+         val prefs = getSharedPreferences("app_settings", MODE_PRIVATE)
+         val current = prefs.getString("app_language", AppLocale.SYSTEM) ?: AppLocale.SYSTEM
+         val selected = values.indexOf(current).coerceAtLeast(0)
+-        val builder = AlertDialog.Builder(this)
++        val builder = BrandDialog.Builder(this)
+             .setTitle(R.string.language_dialog_title)
++            .setHeaderIcon(R.drawable.ic_brand_language)
+             .setSingleChoiceItems(options, selected) { dialog, which ->
+                 prefs.edit().putString("app_language", values[which]).apply()
+                 dialog.dismiss()
+@@ -629,57 +636,58 @@ class MainActivity : Activity() {
+         }
+ 
+     private fun showDashboardMenu(anchor: android.view.View) {
+-        android.widget.PopupMenu(this, anchor).apply {
+-            menu.add(0, 1, 0, R.string.menu_profile)
+-            menu.add(0, 2, 1, R.string.menu_account)
+-            menu.add(0, 3, 2, R.string.menu_location)
+-            menu.add(0, 4, 3, R.string.language)
+-            menu.add(0, 5, 4, R.string.privacy_policy)
+-            val version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
+-            menu.add(0, 6, 5, getString(R.string.menu_version, version))
+-            setOnMenuItemClickListener { item ->
+-                when (item.itemId) {
+-                    1 -> showNicknameDialog(required = false)
+-                    2 -> showAccountAndBackup()
+-                    3 -> showLocationSettings()
+-                    4 -> showLanguageDialog(firstLaunch = false)
+-                    5 -> startActivity(Intent(this@MainActivity, PrivacyPolicyActivity::class.java))
+-                    6 -> AlertDialog.Builder(this@MainActivity)
+-                        .setTitle(R.string.app_name)
+-                        .setMessage(getString(R.string.menu_version, version))
+-                        .setPositiveButton(R.string.close, null).show()
+-                    else -> return@setOnMenuItemClickListener false
+-                }
+-                true
++        val version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
++        BrandUi.popup(this, anchor, listOf(
++            BrandUi.MenuItem(getString(R.string.menu_profile), R.drawable.ic_brand_profile) { showNicknameDialog(required = false) },
++            BrandUi.MenuItem(getString(R.string.menu_account), R.drawable.ic_brand_cloud) { showAccountAndBackup() },
++            BrandUi.MenuItem(getString(R.string.menu_location), R.drawable.ic_brand_location) { showLocationSettings() },
++            BrandUi.MenuItem(getString(R.string.language), R.drawable.ic_brand_language) { showLanguageDialog(firstLaunch = false) },
++            BrandUi.MenuItem(getString(R.string.privacy_policy), R.drawable.ic_brand_shield) {
++                startActivity(Intent(this, PrivacyPolicyActivity::class.java))
++            },
++            BrandUi.MenuItem(getString(R.string.menu_version, version), R.drawable.ic_brand_info) {
++                BrandDialog.Builder(this).setTitle(R.string.app_name)
++                    .setHeaderIcon(R.drawable.ic_brand_info)
++                    .setMessage(getString(R.string.menu_version, version))
++                    .setPositiveButton(R.string.close, null).show()
+             }
+-            show()
+-        }
+-    }
+-
+-    private fun showLocationSettings() {
+-        showActionList(R.string.menu_location, listOf(
+-            getString(R.string.location_permission_settings) to { openAppSettings() },
+-            getString(R.string.resume_title) + " · " + getString(
+-                when {
+-                    !RecordingResume.enabled(this) -> R.string.setting_off
+-                    !RecordingResume.fineLocation(this) || !RecordingResume.backgroundLocation(this) ||
+-                        !RecordingResume.notificationsVisible(this) || !RecordingResume.locationEnabled(this) -> R.string.setup_permissions_needed
+-                    else -> R.string.setting_on
+-                }
+-            ) to { showRecordingResumeSettings() }
+         ))
+     }
+ 
+-    // Use labels and actions together instead of fragile dialog indices.
+-    private fun showActionList(title: Int, options: List<Pair<String, () -> Unit>>) {
+-        AlertDialog.Builder(this).setTitle(title)
+-            .setItems(options.map { it.first }.toTypedArray()) { dialog, which ->
+-                dialog.dismiss()
+-                dashboardHandler.postDelayed({
+-                    if (!isFinishing && !isDestroyed) options[which].second()
+-                }, 120L)
+-            }
+-            .setNegativeButton(R.string.close, null).show()
++    private fun showLocationSettings() {
++        val precise = RecordingResume.fineLocation(this)
++        val resumeEnabled = RecordingResume.enabled(this)
++        val resumeReady = resumeEnabled && precise && RecordingResume.backgroundLocation(this) &&
++            RecordingResume.notificationsVisible(this) && RecordingResume.locationEnabled(this)
++        val body = BrandUi.column(this)
++        val permissions = BrandUi.section(this)
++        BrandUi.append(permissions, BrandUi.heading(this, getString(R.string.setup_location), R.drawable.ic_brand_location), 0)
++        BrandUi.append(permissions, BrandUi.status(this,
++            getString(if (precise) R.string.location_permission_granted else R.string.setup_permissions_needed), precise), 7)
++        BrandUi.append(permissions, BrandUi.label(this, getString(R.string.setup_location_body), 13f), 6)
++        BrandUi.append(body, permissions, 0)
++
++        val recording = BrandUi.section(this)
++        BrandUi.append(recording, BrandUi.heading(this, getString(R.string.resume_title), R.drawable.ic_brand_record), 0)
++        val resumeStatus = when {
++            !resumeEnabled -> R.string.setting_off
++            !resumeReady -> R.string.setup_permissions_needed
++            else -> R.string.setting_on
++        }
++        BrandUi.append(recording, BrandUi.status(this, getString(resumeStatus), resumeReady), 7)
++        BrandUi.append(body, recording, 10)
++        val dialog = BrandDialog.Builder(this).setTitle(R.string.menu_location)
++            .setHeaderIcon(R.drawable.ic_brand_location).setView(body)
++            .setPositiveButton(R.string.close, null).create()
++        BrandUi.append(permissions, BrandUi.button(this, getString(R.string.location_permission_settings),
++            iconId = R.drawable.ic_brand_gear).apply {
++            setOnClickListener { dialog.dismiss(); openAppSettings() }
++        }, 9)
++        BrandUi.append(recording, BrandUi.button(this, getString(R.string.setting_configure),
++            iconId = R.drawable.ic_brand_record).apply {
++            setOnClickListener { dialog.dismiss(); showRecordingResumeSettings() }
++        }, 9)
++        dialog.show()
+     }
+ 
+     private fun showAccountAndBackup() {
+@@ -687,52 +695,40 @@ class MainActivity : Activity() {
+         val connected = googleConnected()
+         val enabled = FirebaseBackupManager.isEnabled(this)
+         val user = FirebaseAuth.getInstance().currentUser
+-        val scroll = android.widget.ScrollView(this).apply { isFillViewport = false }
+-        val body = LinearLayout(this).apply {
+-            orientation = LinearLayout.VERTICAL
+-            setPadding(dp(20), dp(8), dp(20), dp(12))
+-        }
+-        scroll.addView(body)
+-        fun line(value: String, heading: Boolean = false) = TextView(this).apply {
+-            text = value
+-            textSize = if (heading) 16f else 13f
+-            setTextColor(if (heading) Color.rgb(29, 38, 35) else Color.rgb(89, 104, 99))
+-            if (heading) typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+-        }
+-        fun section() {
+-            body.addView(android.view.View(this).apply { setBackgroundColor(Color.rgb(226, 231, 228)) },
+-                LinearLayout.LayoutParams(-1, dp(1)).apply { topMargin = dp(8); bottomMargin = dp(8) })
+-        }
+-        val dialog = AlertDialog.Builder(this).setTitle(R.string.menu_account)
+-            .setView(scroll).setPositiveButton(R.string.close, null).create()
+-        fun action(title: Int, click: () -> Unit) {
+-            body.addView(Button(this).apply {
+-                text = getString(title)
+-                isAllCaps = false
+-                textSize = 14f
+-                minHeight = dp(48)
+-                setTextColor(Color.rgb(47, 103, 77))
+-                background = android.graphics.drawable.RippleDrawable(
+-                    android.content.res.ColorStateList.valueOf(Color.argb(34, 47, 103, 77)),
+-                    dashboardSurface(Color.rgb(235, 243, 237), 12, Color.rgb(220, 232, 222)), null)
++        val body = BrandUi.column(this)
++        val dialog = BrandDialog.Builder(this).setTitle(R.string.menu_account)
++            .setHeaderIcon(R.drawable.ic_brand_cloud)
++            .setView(body).setNegativeButton(R.string.close, null).create()
++        fun action(parent: LinearLayout, title: Int, icon: Int, primary: Boolean = false, click: () -> Unit) {
++            BrandUi.append(parent, BrandUi.button(this, getString(title), primary, icon).apply {
+                 setOnClickListener { click() }
+-            }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
++            }, 9)
+         }
+-        body.addView(line(getString(if (connected) R.string.account_connected else R.string.account_unconnected), true))
+-        if (connected && !user?.email.isNullOrBlank()) body.addView(line(user?.email.orEmpty()))
+-        if (!connected) action(R.string.account_connect) {
++
++        val account = BrandUi.section(this)
++        BrandUi.append(account, BrandUi.heading(this, getString(R.string.setup_google), R.drawable.ic_brand_profile), 0)
++        BrandUi.append(account, BrandUi.status(this,
++            getString(if (connected) R.string.account_connected else R.string.account_unconnected), connected), 8)
++        if (connected && !user?.email.isNullOrBlank())
++            BrandUi.append(account, BrandUi.label(this, user?.email.orEmpty(), 13f), 6)
++        if (!connected) action(account, R.string.account_connect, R.drawable.ic_brand_profile, primary = true) {
+             dialog.dismiss(); startGoogleRecoveryFlow(restoreExisting = false)
+         }
+-        section()
+-        body.addView(line(getString(if (enabled) R.string.backup_enabled else R.string.backup_disabled), true))
+-        val lastBackup = line(getString(R.string.backup_checking))
+-        body.addView(lastBackup)
+-        body.addView(line(getString(R.string.backup_scope)))
++        BrandUi.append(body, account, 0)
++
++        val backup = BrandUi.section(this)
++        BrandUi.append(backup, BrandUi.heading(this, getString(R.string.setup_backup), R.drawable.ic_brand_cloud), 0)
++        BrandUi.append(backup, BrandUi.status(this,
++            getString(if (enabled) R.string.backup_enabled else R.string.backup_disabled), enabled), 8)
++        val lastBackup = BrandUi.label(this, getString(R.string.backup_checking), 13f)
++        BrandUi.append(backup, lastBackup, 8)
++        BrandUi.append(backup, BrandUi.label(this, getString(R.string.backup_scope), 12f), 6)
+         if (enabled) {
+-            action(R.string.backup_now) { dialog.dismiss(); syncBackupNow() }
+-            action(R.string.backup_off) {
++            action(backup, R.string.backup_now, R.drawable.ic_brand_refresh, primary = true) { dialog.dismiss(); syncBackupNow() }
++            action(backup, R.string.backup_off, R.drawable.ic_brand_gear) {
+                 dialog.dismiss()
+-                AlertDialog.Builder(this).setTitle(R.string.backup_off)
++                BrandDialog.Builder(this).setTitle(R.string.backup_off)
++                    .setHeaderIcon(R.drawable.ic_brand_cloud)
+                     .setMessage(R.string.backup_off_note)
+                     .setNegativeButton(R.string.cancel) { _, _ -> showAccountAndBackup() }
+                     .setPositiveButton(R.string.backup_off) { _, _ ->
+@@ -740,22 +736,31 @@ class MainActivity : Activity() {
+                     }.show()
+             }
+         } else if (connected) {
+-            action(R.string.setup_backup_accept) {
++            action(backup, R.string.setup_backup_accept, R.drawable.ic_brand_cloud, primary = true) {
+                 dialog.dismiss(); confirmCloudBackupOptIn { showAccountAndBackup() }
+             }
++        } else {
++            BrandUi.append(backup, BrandUi.label(this, getString(R.string.setup_google_first), 12f), 6)
+         }
+-        section()
+-        action(R.string.account_restore) {
++        BrandUi.append(body, backup, 10)
++
++        val restore = BrandUi.section(this)
++        BrandUi.append(restore, BrandUi.heading(this, getString(R.string.account_restore_heading), R.drawable.ic_brand_restore), 0)
++        BrandUi.append(restore, BrandUi.label(this, getString(R.string.account_restore_description), 13f), 6)
++        action(restore, R.string.account_restore, R.drawable.ic_brand_restore) {
+             dialog.dismiss()
+-            AlertDialog.Builder(this).setTitle(R.string.account_restore)
++            BrandDialog.Builder(this).setTitle(R.string.account_restore)
++                .setHeaderIcon(R.drawable.ic_brand_restore)
+                 .setMessage(R.string.account_restore_note)
+                 .setNegativeButton(R.string.cancel) { _, _ -> showAccountAndBackup() }
+                 .setPositiveButton(R.string.account_restore) { _, _ -> startGoogleRecoveryFlow(true) }.show()
+         }
+-        section()
+-        action(R.string.account_management) {
+-            dialog.dismiss(); showAccountManagement()
++        BrandUi.append(body, restore, 10)
++        val management = BrandUi.button(this, getString(R.string.account_management),
++            iconId = R.drawable.ic_brand_gear, row = true).apply {
++            setOnClickListener { dialog.dismiss(); showAccountManagement() }
+         }
++        BrandUi.append(body, management, 12)
+         dialog.show()
+         FirebaseBackupManager.getLastSuccessfulBackup(this) { last ->
+             runOnUiThread {
+@@ -771,9 +776,15 @@ class MainActivity : Activity() {
+     }
+ 
+     private fun showAccountManagement() {
+-        showActionList(R.string.account_management, listOf(
+-            getString(R.string.account_delete) to { confirmAccountDeletion() }
+-        ))
++        val body = BrandUi.column(this)
++        val dialog = BrandDialog.Builder(this).setTitle(R.string.account_management)
++            .setHeaderIcon(R.drawable.ic_brand_gear).setView(body)
++            .setNegativeButton(R.string.close, null).create()
++        BrandUi.append(body, BrandUi.button(this, getString(R.string.account_delete),
++            iconId = R.drawable.ic_brand_delete, dangerAction = true, row = true).apply {
++            setOnClickListener { dialog.dismiss(); confirmAccountDeletion() }
++        }, 0)
++        dialog.show()
+     }
+ 
+     private fun styleActionButton(
+@@ -816,8 +827,9 @@ class MainActivity : Activity() {
+     private fun confirmCloudBackupOptIn(afterChange: (() -> Unit)? = null) {
+         if (isFinishing || isDestroyed) return
+         refreshFirstRunSetup()
+-        AlertDialog.Builder(this)
++        BrandDialog.Builder(this)
+             .setTitle(R.string.setup_backup_consent_title)
++            .setHeaderIcon(R.drawable.ic_brand_cloud)
+             .setMessage(R.string.setup_backup_consent_body)
+             .setNegativeButton(R.string.setup_backup_decline) { _, _ ->
+                 FirebaseBackupManager.setEnabled(this, false)
+@@ -885,7 +897,7 @@ class MainActivity : Activity() {
+ 
+     private fun showGoogleSignInDiagnostics(detail: String) {
+         val report = googleSignInDiagnostics(detail)
+-        AlertDialog.Builder(this)
++        BrandDialog.Builder(this)
+             .setTitle(getString(R.string.login_failure))
+             .setMessage(getString(R.string.login_diagnostics_body))
+             .setNeutralButton(getString(R.string.login_copy)) { _, _ ->
+@@ -1029,8 +1041,9 @@ class MainActivity : Activity() {
+             Toast.makeText(this, getString(R.string.delete_no_account), Toast.LENGTH_SHORT).show()
+             return
+         }
+-        AlertDialog.Builder(this)
++        BrandDialog.Builder(this)
+             .setTitle(R.string.delete_title)
++            .setHeaderIcon(R.drawable.ic_brand_delete).setDangerAction()
+             .setMessage(R.string.delete_warning)
+             .setNegativeButton(R.string.cancel, null)
+             .setPositiveButton(R.string.delete_permanent) { _, _ ->
+@@ -1091,8 +1104,9 @@ class MainActivity : Activity() {
+     }
+ 
+     private fun showLocationDisclosureAndStart() {
+-        AlertDialog.Builder(this)
++        BrandDialog.Builder(this)
+             .setTitle(R.string.location_disclosure_title)
++            .setHeaderIcon(R.drawable.ic_brand_location)
+             .setMessage(R.string.location_disclosure_body)
+             .setNegativeButton(R.string.cancel, null)
+             .setPositiveButton(R.string.agree_start) { _, _ ->
+@@ -1150,9 +1164,10 @@ class MainActivity : Activity() {
+             !RecordingResume.locationEnabled(this) -> R.string.resume_needs_location_services
+             else -> R.string.resume_ready
+         }
+-        val dialog = AlertDialog.Builder(this)
++        val dialog = BrandDialog.Builder(this)
+             .setTitle(R.string.resume_title)
+-            .setMessage(getString(R.string.resume_disclosure) + "\n\n" + getString(status))
++            .setHeaderIcon(R.drawable.ic_brand_record)
++            .setMessage(getString(status) + "\n\n" + getString(R.string.resume_disclosure))
+             .setNegativeButton(android.R.string.cancel, null)
+             .setPositiveButton(if (enabled) R.string.resume_settings else R.string.resume_accept) { _, _ ->
+                 if (RecordingResume.setEnabled(this, true)) configureResumePermissions()
+@@ -1177,8 +1192,9 @@ class MainActivity : Activity() {
+         val label = if (Build.VERSION.SDK_INT >= 30)
+             packageManager.backgroundPermissionOptionLabel.toString()
+         else getString(R.string.resume_allow_always)
+-        AlertDialog.Builder(this)
++        BrandDialog.Builder(this)
+             .setTitle(R.string.resume_title)
++            .setHeaderIcon(R.drawable.ic_brand_record)
+             .setMessage(getString(R.string.resume_permission_instructions, label))
+             .setNegativeButton(android.R.string.cancel, null)
+             .setPositiveButton(R.string.resume_settings) { _, _ -> openAppSettings() }
+@@ -1199,7 +1215,7 @@ class MainActivity : Activity() {
+             // Onboarding only grants permission; it must never start recording automatically.
+             refreshFirstRunSetup()
+             if (!RecordingResume.fineLocation(this)) {
+-                AlertDialog.Builder(this)
++                BrandDialog.Builder(this)
+                     .setTitle(R.string.setup_location)
+                     .setMessage(R.string.setup_location_denied)
+                     .setPositiveButton(R.string.open_app_settings) { _, _ -> openAppSettings() }
+@@ -1213,7 +1229,7 @@ class MainActivity : Activity() {
+         if (fineGranted) {
+             startLocationTrackingService()
+         } else {
+-            AlertDialog.Builder(this)
++            BrandDialog.Builder(this)
+                 .setTitle(R.string.permission_required_title)
+                 .setMessage(R.string.permission_required_body)
+                 .setPositiveButton(R.string.open_app_settings) { _, _ -> openAppSettings() }
+diff --git a/app/src/main/java/com/earthunlock/app/TimelineActivity.kt b/app/src/main/java/com/earthunlock/app/TimelineActivity.kt
+index e24275e..d829649 100644
+--- a/app/src/main/java/com/earthunlock/app/TimelineActivity.kt
++++ b/app/src/main/java/com/earthunlock/app/TimelineActivity.kt
+@@ -1,7 +1,6 @@
+ package com.earthunlock.app
+ 
+ import android.app.Activity
+-import android.app.AlertDialog
+ import android.content.res.ColorStateList
+ import android.content.Context
+ import android.content.Intent
+@@ -120,8 +119,9 @@ class TimelineActivity : Activity() {
+         header.addView(label(getString(R.string.timeline_title), 23f, ink, true).apply { gravity = Gravity.CENTER },
+             LinearLayout.LayoutParams(0, -2, 1f))
+         val info = control("ⓘ", R.string.timeline_history_info) {
+-            AlertDialog.Builder(this)
++            BrandDialog.Builder(this)
+                 .setTitle(R.string.timeline_history_info)
++                .setHeaderIcon(R.drawable.ic_brand_info)
+                 .setMessage(getString(R.string.timeline_history_note) + "\n\n" + getString(R.string.timeline_dash_note))
+                 .setPositiveButton(android.R.string.ok, null)
+                 .show()
+diff --git a/app/src/main/res/drawable/ic_brand_check.xml b/app/src/main/res/drawable/ic_brand_check.xml
+new file mode 100644
+index 0000000..d717fcc
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_brand_check.xml
+@@ -0,0 +1,3 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M5,12l4,4l10,-10"/>
++</vector>
+diff --git a/app/src/main/res/drawable/ic_brand_cloud.xml b/app/src/main/res/drawable/ic_brand_cloud.xml
+new file mode 100644
+index 0000000..95cd9b8
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_brand_cloud.xml
+@@ -0,0 +1,3 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M6,18h12a4,4 0,0 0,0 -8h-1a6,6 0,0 0,-11 -2A5,5 0,0 0,6 18"/>
++</vector>
+diff --git a/app/src/main/res/drawable/ic_brand_delete.xml b/app/src/main/res/drawable/ic_brand_delete.xml
+new file mode 100644
+index 0000000..82542f6
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_brand_delete.xml
+@@ -0,0 +1,3 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M4,6h16M9,6V3h6v3M7,6l1,15h8l1,-15M10,10v7M14,10v7"/>
++</vector>
+diff --git a/app/src/main/res/drawable/ic_brand_gear.xml b/app/src/main/res/drawable/ic_brand_gear.xml
+new file mode 100644
+index 0000000..838599b
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_brand_gear.xml
+@@ -0,0 +1,4 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M12,8a4,4 0,1 0,0 8a4,4 0,0 0,0 -8"/>
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M12,2v3M12,19v3M2,12h3M19,12h3M5,5l2,2M17,17l2,2M5,19l2,-2M17,7l2,-2"/>
++</vector>
+diff --git a/app/src/main/res/drawable/ic_brand_info.xml b/app/src/main/res/drawable/ic_brand_info.xml
+new file mode 100644
+index 0000000..4605608
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_brand_info.xml
+@@ -0,0 +1,5 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M12,22a10,10 0,1 0,0 -20a10,10 0,0 0,0 20"/>
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M12,11v6"/>
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M12,7h0.01"/>
++</vector>
+diff --git a/app/src/main/res/drawable/ic_brand_language.xml b/app/src/main/res/drawable/ic_brand_language.xml
+new file mode 100644
+index 0000000..91936cd
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_brand_language.xml
+@@ -0,0 +1,5 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M12,22a10,10 0,1 0,0 -20a10,10 0,0 0,0 20"/>
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M2,12h20"/>
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M12,2c-6,6 -6,14 0,20c6,-6 6,-14 0,-20"/>
++</vector>
+diff --git a/app/src/main/res/drawable/ic_brand_location.xml b/app/src/main/res/drawable/ic_brand_location.xml
+new file mode 100644
+index 0000000..f4532d2
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_brand_location.xml
+@@ -0,0 +1,4 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M12,21s-7,-6.5 -7,-12a7,7 0,1 1,14 0c0,5.5 -7,12 -7,12"/>
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M12,12a3,3 0,1 0,0 -6a3,3 0,0 0,0 6"/>
++</vector>
+diff --git a/app/src/main/res/drawable/ic_brand_profile.xml b/app/src/main/res/drawable/ic_brand_profile.xml
+new file mode 100644
+index 0000000..665bb7a
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_brand_profile.xml
+@@ -0,0 +1,4 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M12,12a4,4 0,1 0,0 -8a4,4 0,0 0,0 8"/>
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M4,21v-2c0,-3 4,-5 8,-5s8,2 8,5v2"/>
++</vector>
+diff --git a/app/src/main/res/drawable/ic_brand_record.xml b/app/src/main/res/drawable/ic_brand_record.xml
+new file mode 100644
+index 0000000..755e6a5
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_brand_record.xml
+@@ -0,0 +1,4 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M12,22a10,10 0,1 0,0 -20a10,10 0,0 0,0 20"/>
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M12,16a4,4 0,1 0,0 -8a4,4 0,0 0,0 8"/>
++</vector>
+diff --git a/app/src/main/res/drawable/ic_brand_refresh.xml b/app/src/main/res/drawable/ic_brand_refresh.xml
+new file mode 100644
+index 0000000..0e014fd
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_brand_refresh.xml
+@@ -0,0 +1,4 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M20,7a9,9 0,1 0,1 8"/>
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M20,3v5h-5"/>
++</vector>
+diff --git a/app/src/main/res/drawable/ic_brand_restore.xml b/app/src/main/res/drawable/ic_brand_restore.xml
+new file mode 100644
+index 0000000..609563a
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_brand_restore.xml
+@@ -0,0 +1,5 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M4,12h16"/>
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M10,6l-6,6l6,6"/>
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M20,6v12"/>
++</vector>
+diff --git a/app/src/main/res/drawable/ic_brand_shield.xml b/app/src/main/res/drawable/ic_brand_shield.xml
+new file mode 100644
+index 0000000..5c20aa0
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_brand_shield.xml
+@@ -0,0 +1,4 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M12,2l8,4v5c0,5 -3,9 -8,11c-5,-2 -8,-6 -8,-11v-5z"/>
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M8,12l3,3l5,-6"/>
++</vector>
+diff --git a/app/src/main/res/values-ja/strings.xml b/app/src/main/res/values-ja/strings.xml
+index 35a012c..761ade5 100644
+--- a/app/src/main/res/values-ja/strings.xml
++++ b/app/src/main/res/values-ja/strings.xml
+@@ -115,7 +115,7 @@
+     <string name="language_japanese">日本語</string>
+     <string name="permission_required_body">移動経路の周囲12mの地図を公開するには正確な位置情報が必要です。アプリ設定で許可してから再試行してください。</string>
+     <string name="location_disclosure_body">MY EARTH は、記録を明示的に開始した場合にのみ GPS の緯度・経度、精度、測定時刻を処理し、現在地を表示して通った道の周辺の地図を公開します。\n\n記録を停止するまで、画面が消えているときや他のアプリを使用中も Android のフォアグラウンドサービスで位置情報の記録を継続し、記録通知を表示します。\n\n元の GPS 座標と時系列の移動経路は端末内に保存します。クラウドバックアップに別途同意した場合に限り公開済みの 5m 地図セル識別子を Firebase に保存します。元の GPS や経路はアップロードされません。地図表示のためタイル提供元へ地図領域のリクエストを送信する場合があります。\n\n同意しない場合は位置情報の権限を要求せず、記録を開始しません。</string>
+-    <string name="privacy_body">MY EARTH プライバシーポリシー（0.10.57）\n運営者・お問い合わせ：MY EARTH · headjin486@gmail.com\n\n1. 取り扱う情報と目的\n記録を開始した場合、GPS の緯度・経度、精度、時刻を処理し、現在地の表示、訪問済み地図の公開、記録統計を提供します。Firebase Authentication は匿名 ID と任意の Google アカウントの連携・復元に利用します。\n\n2. 位置情報の記録\n記録は利用者が開始し、アプリまたは通知から停止できます。画面が消えているときや他のアプリを使用中もフォアグラウンドサービスで記録します。再起動後の自動再開は別途同意し、正確な位置情報、バックグラウンド位置情報、通知を許可し、再起動または更新前に記録中だった場合に限り、アプリを閉じているときや使用していないときにも位置情報を収集します。自動再開の無効化、記録の停止、権限の取り消しが可能です。\n\n3. 保存と保持\n元の GPS 座標、時刻、移動経路は端末内のアプリ専用 SQLite に保存され、クラウドの地図バックアップには送信されません。アプリデータの消去またはアンインストールにより端末内の記録は削除されます。Android の自動バックアップは無効です。別途バックアップに同意した場合のみ、公開済みの 5m 地図セル識別子を Firebase Cloud Firestore のソウルリージョンに UID ごとに保存します。新規バックアップ設定には Google 連携が必要です。旧匿名バックアップは連携するまで既存 UID に紐づきます。バックアップの無効化と削除は別の操作であり、クラウドのデータは削除を要求するまで保存されます。\n\n4. 外部サービス\nFirebase Authentication：認証とアカウント連携。Cloud Firestore：任意の地図セルバックアップ。OpenStreetMap ベースの地図提供元：地図表示のため IP アドレス、リクエストした地図領域、アクセス時刻が処理される場合があります。広告や分析目的で位置情報は収集しません。\n\n5. 利用者の選択\nAndroid の設定から権限を取り消し、アプリから記録、自動再開、バックアップを停止できます。アカウントおよびクラウドデータの削除を要求できます。端末内の記録とクラウドバックアップは別々です。\n\n6. お問い合わせ\nheadjin486@gmail.com</string>
++    <string name="privacy_body">MY EARTH プライバシーポリシー（0.10.58）\n運営者・お問い合わせ：MY EARTH · headjin486@gmail.com\n\n1. 取り扱う情報と目的\n記録を開始した場合、GPS の緯度・経度、精度、時刻を処理し、現在地の表示、訪問済み地図の公開、記録統計を提供します。Firebase Authentication は匿名 ID と任意の Google アカウントの連携・復元に利用します。\n\n2. 位置情報の記録\n記録は利用者が開始し、アプリまたは通知から停止できます。画面が消えているときや他のアプリを使用中もフォアグラウンドサービスで記録します。再起動後の自動再開は別途同意し、正確な位置情報、バックグラウンド位置情報、通知を許可し、再起動または更新前に記録中だった場合に限り、アプリを閉じているときや使用していないときにも位置情報を収集します。自動再開の無効化、記録の停止、権限の取り消しが可能です。\n\n3. 保存と保持\n元の GPS 座標、時刻、移動経路は端末内のアプリ専用 SQLite に保存され、クラウドの地図バックアップには送信されません。アプリデータの消去またはアンインストールにより端末内の記録は削除されます。Android の自動バックアップは無効です。別途バックアップに同意した場合のみ、公開済みの 5m 地図セル識別子を Firebase Cloud Firestore のソウルリージョンに UID ごとに保存します。新規バックアップ設定には Google 連携が必要です。旧匿名バックアップは連携するまで既存 UID に紐づきます。バックアップの無効化と削除は別の操作であり、クラウドのデータは削除を要求するまで保存されます。\n\n4. 外部サービス\nFirebase Authentication：認証とアカウント連携。Cloud Firestore：任意の地図セルバックアップ。OpenStreetMap ベースの地図提供元：地図表示のため IP アドレス、リクエストした地図領域、アクセス時刻が処理される場合があります。広告や分析目的で位置情報は収集しません。\n\n5. 利用者の選択\nAndroid の設定から権限を取り消し、アプリから記録、自動再開、バックアップを停止できます。アカウントおよびクラウドデータの削除を要求できます。端末内の記録とクラウドバックアップは別々です。\n\n6. お問い合わせ\nheadjin486@gmail.com</string>
+     <string name="menu_profile">マイプロフィール</string>
+     <string name="menu_account">アカウントとバックアップ</string>
+     <string name="menu_location">位置情報と記録設定</string>
+@@ -221,4 +221,8 @@
+     <string name="delete_process_error">クラウドバックアップの削除処理に失敗したため、アカウントは削除されていません。詳細：%1$s</string>
+     <string name="delete_query_error">クラウドバックアップを確認できなかったため、アカウントは削除されていません。接続後に再試行してください。詳細：%1$s</string>
+     <string name="dashboard_area_label">公開面積</string>
++    <string name="location_permission_granted">正確な位置情報を許可済み</string>
++    <string name="account_restore_heading">復元</string>
++    <string name="account_restore_description">地図のバックアップに使用した Google アカウントから復元できます。</string>
++    <string name="setting_configure">自動記録の設定を変更</string>
+ </resources>
+\ No newline at end of file
+diff --git a/app/src/main/res/values-ko/strings.xml b/app/src/main/res/values-ko/strings.xml
+index 27c9140..745e2fb 100644
+--- a/app/src/main/res/values-ko/strings.xml
++++ b/app/src/main/res/values-ko/strings.xml
+@@ -43,7 +43,7 @@
+     <string name="save">저장</string>
+     <string name="nickname_invalid">2~12자 문자·숫자·밑줄만 사용할 수 있습니다.</string>
+     <string name="privacy_title">MY EARTH 개인정보 처리 안내</string>
+-    <string name="privacy_body">MY EARTH 개인정보 처리방침 (0.10.57)\n운영자 및 문의: MY EARTH · headjin486@gmail.com\n\n1. 처리하는 정보와 목적\n사용자가 시작한 발자취 기록을 위해 GPS 위도·경도, 정확도, 시각을 처리하여 현재 위치, 지도 해금, 이동 통계를 제공합니다. Firebase 인증은 익명 UID 및 선택한 Google 계정 연결·복구에 이용합니다.\n\n2. 위치 기록\n기록은 사용자가 직접 시작하고 앱 또는 알림에서 종료할 수 있습니다. 화면이 꺼지거나 다른 앱을 사용하는 동안에도 포그라운드 서비스가 위치를 처리합니다. 재부팅·업데이트 후 자동 재개는 별도로 동의하고 정확한 위치·항상 허용·알림 권한을 허용한 경우에만 사용하며, 재부팅 또는 업데이트 전 기록이 진행 중이었을 때 앱이 닫혀 있거나 사용 중이 아닐 때에도 위치를 수집합니다. 자동 재개를 끄거나 기록을 종료하거나 권한을 철회할 수 있습니다.\n\n3. 저장 및 보유\n원본 GPS 좌표, 시각 및 이동 경로는 기기 내부 앱 전용 SQLite에 저장되며 클라우드 지도 백업으로 전송하지 않습니다. 앱 데이터 삭제 또는 제거 시 로컬 기록은 삭제됩니다. Android 자동 백업은 꺼져 있습니다. 별도 백업 동의 시 해금된 5m 지도 셀 식별자만 Firebase Cloud Firestore 서울 리전에 UID별로 보관합니다. 새 백업 설정에는 Google 연결이 필요하며 이전 익명 계정 백업은 연결하기 전까지 기존 UID에 귀속됩니다. 백업 끄기와 서버 백업 삭제는 별개이며, 서버 백업은 이용자가 삭제할 때까지 보유합니다.\n\n4. 외부 서비스\nFirebase Authentication: 인증 및 Google 계정 연결. Firebase Cloud Firestore: 선택적 해금 지도 셀 백업. OpenStreetMap 기반 지도 공급자: 지도 타일 요청 과정에서 IP, 요청 영역, 접속 시각 처리 가능. 광고·분석 목적으로 위치를 수집하지 않습니다.\n\n5. 이용자의 선택\nAndroid 설정에서 위치 및 알림 권한을 철회할 수 있고, 앱에서 기록·자동 재개·클라우드 백업을 끄거나 계정 및 클라우드 데이터 삭제를 요청할 수 있습니다. 서버 백업 삭제와 기기 내부 기록 삭제는 별개입니다.\n\n6. 문의\nheadjin486@gmail.com</string>
++    <string name="privacy_body">MY EARTH 개인정보 처리방침 (0.10.58)\n운영자 및 문의: MY EARTH · headjin486@gmail.com\n\n1. 처리하는 정보와 목적\n사용자가 시작한 발자취 기록을 위해 GPS 위도·경도, 정확도, 시각을 처리하여 현재 위치, 지도 해금, 이동 통계를 제공합니다. Firebase 인증은 익명 UID 및 선택한 Google 계정 연결·복구에 이용합니다.\n\n2. 위치 기록\n기록은 사용자가 직접 시작하고 앱 또는 알림에서 종료할 수 있습니다. 화면이 꺼지거나 다른 앱을 사용하는 동안에도 포그라운드 서비스가 위치를 처리합니다. 재부팅·업데이트 후 자동 재개는 별도로 동의하고 정확한 위치·항상 허용·알림 권한을 허용한 경우에만 사용하며, 재부팅 또는 업데이트 전 기록이 진행 중이었을 때 앱이 닫혀 있거나 사용 중이 아닐 때에도 위치를 수집합니다. 자동 재개를 끄거나 기록을 종료하거나 권한을 철회할 수 있습니다.\n\n3. 저장 및 보유\n원본 GPS 좌표, 시각 및 이동 경로는 기기 내부 앱 전용 SQLite에 저장되며 클라우드 지도 백업으로 전송하지 않습니다. 앱 데이터 삭제 또는 제거 시 로컬 기록은 삭제됩니다. Android 자동 백업은 꺼져 있습니다. 별도 백업 동의 시 해금된 5m 지도 셀 식별자만 Firebase Cloud Firestore 서울 리전에 UID별로 보관합니다. 새 백업 설정에는 Google 연결이 필요하며 이전 익명 계정 백업은 연결하기 전까지 기존 UID에 귀속됩니다. 백업 끄기와 서버 백업 삭제는 별개이며, 서버 백업은 이용자가 삭제할 때까지 보유합니다.\n\n4. 외부 서비스\nFirebase Authentication: 인증 및 Google 계정 연결. Firebase Cloud Firestore: 선택적 해금 지도 셀 백업. OpenStreetMap 기반 지도 공급자: 지도 타일 요청 과정에서 IP, 요청 영역, 접속 시각 처리 가능. 광고·분석 목적으로 위치를 수집하지 않습니다.\n\n5. 이용자의 선택\nAndroid 설정에서 위치 및 알림 권한을 철회할 수 있고, 앱에서 기록·자동 재개·클라우드 백업을 끄거나 계정 및 클라우드 데이터 삭제를 요청할 수 있습니다. 서버 백업 삭제와 기기 내부 기록 삭제는 별개입니다.\n\n6. 문의\nheadjin486@gmail.com</string>
+     <string name="brand_tagline">내가 걸어온 길, 나만의 지도가 되다.</string>\n    <string name="dashboard_menu">앱 메뉴</string>
+     <string name="dashboard_footsteps">👣 나의 발자취</string>
+     <string name="dashboard_earth_percent">지구 전체 지도 대비 %1$s</string>
+@@ -220,4 +220,8 @@
+     <string name="delete_process_error">클라우드 백업 삭제 처리 중 오류가 발생해 계정은 삭제하지 않았습니다. 상세: %1$s</string>
+     <string name="delete_query_error">클라우드 백업을 확인하지 못해 계정은 삭제하지 않았습니다. 네트워크 연결 후 다시 시도해 주세요. 상세: %1$s</string>
+     <string name="dashboard_area_label">공개 면적</string>
++    <string name="location_permission_granted">정확한 위치 허용됨</string>
++    <string name="account_restore_heading">복원</string>
++    <string name="account_restore_description">지도 백업에 사용한 Google 계정으로 복원할 수 있습니다.</string>
++    <string name="setting_configure">자동 기록 설정 변경</string>
+ </resources>
+\ No newline at end of file
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 44ebfca..60cb3a9 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -43,7 +43,7 @@
+     <string name="save">Save</string>
+     <string name="nickname_invalid">Use 2–12 letters, numbers, or underscores.</string>
+     <string name="privacy_title">MY EARTH Privacy Notice</string>
+-    <string name="privacy_body">MY EARTH Privacy Policy (0.10.57)\nOperator and inquiries: MY EARTH · headjin486@gmail.com\n\n1. Data and purpose\nWhen you start recording, GPS latitude, longitude, accuracy and time are processed to show your position, reveal visited map areas and calculate recording statistics. Firebase Authentication supports anonymous IDs and optional Google account linking and recovery.\n\n2. Location recording\nYou start recording yourself and can stop in the app or notification. The foreground service records while the screen is off or another app is open. Optional reboot or app-update auto-resume collects location even when the app is closed or not in use, only if you separately consent, allow precise and background location and notifications, and recording was active before reboot or update. Disable auto-resume, stop recording or revoke permissions at any time.\n\n3. Storage and retention\nRaw GPS coordinates, timestamps and routes stay in app-private SQLite and are not sent to the cloud map backup. Clearing app data or uninstalling deletes local records. Android automatic backup is disabled. Only unlocked 5 m map cell IDs are stored in Firebase Cloud Firestore\'s Seoul region by UID, when you separately opt in to backup. New backup setup requires Google linking; older anonymous backups remain tied to their existing UID until linked. Disabling backup does not delete existing cloud data; it is retained until you request deletion.\n\n4. External services\nFirebase Authentication: authentication and account linking. Cloud Firestore: optional cell backup. OpenStreetMap-based tile provider: IP address, requested tile areas and access times may be processed for map display. Location is not collected for advertising or analytics.\n\n5. Your choices\nRevoke permissions in Android settings; stop recording or disable auto-resume and backup in the app. You may request deletion of your account and cloud data. Local history and cloud backups are separate.\n\n6. Contact\nheadjin486@gmail.com</string>
++    <string name="privacy_body">MY EARTH Privacy Policy (0.10.58)\nOperator and inquiries: MY EARTH · headjin486@gmail.com\n\n1. Data and purpose\nWhen you start recording, GPS latitude, longitude, accuracy and time are processed to show your position, reveal visited map areas and calculate recording statistics. Firebase Authentication supports anonymous IDs and optional Google account linking and recovery.\n\n2. Location recording\nYou start recording yourself and can stop in the app or notification. The foreground service records while the screen is off or another app is open. Optional reboot or app-update auto-resume collects location even when the app is closed or not in use, only if you separately consent, allow precise and background location and notifications, and recording was active before reboot or update. Disable auto-resume, stop recording or revoke permissions at any time.\n\n3. Storage and retention\nRaw GPS coordinates, timestamps and routes stay in app-private SQLite and are not sent to the cloud map backup. Clearing app data or uninstalling deletes local records. Android automatic backup is disabled. Only unlocked 5 m map cell IDs are stored in Firebase Cloud Firestore\'s Seoul region by UID, when you separately opt in to backup. New backup setup requires Google linking; older anonymous backups remain tied to their existing UID until linked. Disabling backup does not delete existing cloud data; it is retained until you request deletion.\n\n4. External services\nFirebase Authentication: authentication and account linking. Cloud Firestore: optional cell backup. OpenStreetMap-based tile provider: IP address, requested tile areas and access times may be processed for map display. Location is not collected for advertising or analytics.\n\n5. Your choices\nRevoke permissions in Android settings; stop recording or disable auto-resume and backup in the app. You may request deletion of your account and cloud data. Local history and cloud backups are separate.\n\n6. Contact\nheadjin486@gmail.com</string>
+     <string name="brand_tagline">YOUR FOOTSTEPS. YOUR WORLD.</string>\n    <string name="dashboard_menu">App menu</string>
+     <string name="dashboard_footsteps">👣 My footsteps</string>
+     <string name="dashboard_earth_percent">Earth map share: %1$s</string>
+@@ -220,4 +220,8 @@
+     <string name="delete_process_error">Cloud backup deletion failed; the account was not deleted. Details: %1$s</string>
+     <string name="delete_query_error">Could not check cloud backup; account not deleted. Reconnect and retry. Details: %1$s</string>
+     <string name="dashboard_area_label">Revealed area</string>
++    <string name="location_permission_granted">Precise location allowed</string>
++    <string name="account_restore_heading">Restore</string>
++    <string name="account_restore_description">Use the Google account that holds your map backup.</string>
++    <string name="setting_configure">Configure auto-resume</string>
+ </resources>
+\ No newline at end of file
+diff --git a/scripts/verify-brand-ui.py b/scripts/verify-brand-ui.py
+new file mode 100644
+index 0000000..c3ffb24
+--- /dev/null
++++ b/scripts/verify-brand-ui.py
+@@ -0,0 +1,33 @@
++from pathlib import Path
++import re, xml.etree.ElementTree as ET
++base = Path("app/src/main")
++src = base / "java/com/earthunlock/app"
++main=(src/"MainActivity.kt").read_text()
++timeline=(src/"TimelineActivity.kt").read_text()
++brand=(src/"BrandDialog.kt").read_text()
++assert 'android.widget.PopupMenu' not in main and 'AlertDialog.Builder' not in main and 'AlertDialog.Builder' not in timeline
++assert 'BrandUi.popup(this, anchor' in main
++assert 'BrandDialog.Builder(this)' in main and 'BrandDialog.Builder(this)' in timeline
++assert 'setSingleChoiceItems(options, selected)' in main and 'trailingCheck = selected >= 0' in brand
++assert 'setCancelable(false)' in main and 'setCanceledOnTouchOutside(false)' in main
++assert 'getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener' in main and 'NicknameRules.isValid(nickname)' in main
++assert 'Color.rgb(13, 25, 38)' in brand and 'Color.rgb(177, 235, 111)' in brand
++assert 'setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))' in brand
++assert 'ScrollView(activity)' in brand and 'FLAG_DIM_BEHIND' in brand
++assert 'isOutsideTouchable = true' in brand and 'PopupWindow(scroll, width, -2, true)' in brand
++assert 'ActivityCompat.requestPermissions' in main and 'GoogleSignIn.getClient' in main
++account=main[main.index("private fun showAccountAndBackup()"):main.index("private fun syncBackupNow()")]
++for key in ('account_connected','backup_enabled','backup_checking','backup_scope','backup_now','account_restore','account_management'):
++    assert 'R.string.'+key in account
++assert account.count('BrandUi.section(this)') == 3
++assert 'getLastSuccessfulBackup(this)' in account
++assert 'R.string.account_delete' not in account
++assert 'confirmCloudBackupOptIn { showAccountAndBackup() }' in account
++assert 'FirebaseBackupManager.setEnabled(this, true)' not in account
++for f in (main, timeline, brand):
++    for icon in set(re.findall(r'R.drawable.(ic_brand_\w+)',f)):
++        root = ET.parse(base/'res/drawable'/f'{icon}.xml').getroot()
++        assert root.tag=='vector'
++assert 'recordToolsColumn.addView(recordActionButton' in main
++assert 'TimelineViewportScroll' in timeline
++print("PASS: MY EARTH app-owned menu/dialog styling, visible choices and separated backup status/actions; system permissions and Google flows retained.")
+diff --git a/scripts/verify-play-release-policy.py b/scripts/verify-play-release-policy.py
+index 6e18b5c..9f56376 100644
+--- a/scripts/verify-play-release-policy.py
++++ b/scripts/verify-play-release-policy.py
+@@ -13,9 +13,9 @@ assert "showAccountAndBackup()" in menu and "showLanguageDialog(firstLaunch = fa
+ account = activity[activity.index("private fun showAccountAndBackup()"):activity.index("private fun styleActionButton(")]
+ assert account.index("R.string.account_connect") < account.index("R.string.backup_enabled") < account.index("R.string.backup_now") < account.index("R.string.account_restore") < account.index("R.string.account_management")
+ assert "confirmCloudBackupOptIn { showAccountAndBackup() }" in account
+-assert "R.string.account_delete) to { confirmAccountDeletion() }" in account
++assert "getString(R.string.account_delete)" in account and "confirmAccountDeletion()" in account
+ assert "FirebaseBackupManager.setEnabled(this, true)" not in account
+-assert "options[which].second()" in activity and "dialog.dismiss()" in activity
++assert "BrandUi.popup(this, anchor" in activity and "dialog.dismiss()" in activity
+ assert "recordToolsColumn.addView(timelineButton" in activity
+ assert "TimelineActivity::class.java" in activity
+ assert "BadgeManager" not in activity
+@@ -53,8 +53,8 @@ assert restore.index("FirebaseBackupManager.setEnabled(this, false)") < restore.
+ 
+ 
+ assert 'collection("exploration_backups").document(user.uid).collection("chunks")' in manager
+-assert 'versionCode = 110' in gradle
+-assert 'versionName = "0.10.57"' in gradle
++assert 'versionCode = 111' in gradle
++assert 'versionName = "0.10.58"' in gradle
+ assert 'isMinifyEnabled = true' in gradle
+ assert 'isShrinkResources = true' in gradle
+ assert 'proguard-android-optimize.txt' in gradle
