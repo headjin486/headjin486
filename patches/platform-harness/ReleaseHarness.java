@@ -69,6 +69,10 @@ public final class ReleaseHarness extends Instrumentation {
                     save(st,"polish");
                     require(st.getReadableDatabase().getVersion()==("seed62".equals(mode)?8:7),"prior schema mismatch");
                     require(fixture.edit().putString("polish_daily",dailyFingerprint(st)).commit(),"Snapshot failed");
+                    String priorNickname=ctx.getSharedPreferences("earth_unlock_profile",Context.MODE_PRIVATE).getString("nickname","");
+                    require(!priorNickname.isEmpty(),"Prior nickname must not be empty");
+                    require(fixture.edit().putString("prior_nickname",priorNickname).commit(),"Nickname snapshot failed");
+
                 }
                 require(ctx.getSharedPreferences("my_earth_recording_resume",Context.MODE_PRIVATE).edit()
                     .putBoolean("boot_resume_opt_in_v1",true).putBoolean("recording_requested",false).commit(),
@@ -109,7 +113,7 @@ public final class ReleaseHarness extends Instrumentation {
                 }
                 require("complete".equals(ctx.getSharedPreferences("my_earth_first_run",Context.MODE_PRIVATE)
                     .getString("setup_state_v1","")),"Existing install must not receive onboarding");
-                require("SmokeTest".equals(ctx.getSharedPreferences("earth_unlock_profile",Context.MODE_PRIVATE)
+                require(fixture.getString("prior_nickname","SmokeTest").equals(ctx.getSharedPreferences("earth_unlock_profile",Context.MODE_PRIVATE)
                     .getString("nickname","")),"Existing nickname changed");
                 require("en".equals(ctx.getSharedPreferences("app_settings",Context.MODE_PRIVATE)
                     .getString("app_language","")),"Existing language changed");

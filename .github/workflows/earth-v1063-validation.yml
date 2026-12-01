@@ -1,0 +1,82 @@
+name: MY EARTH 0.10.63 exact signed APK validation
+on:
+  push:
+    branches: [my-earth-v1063-validation]
+    paths: ['.github/workflows/earth-v1063-validation.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  exact-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+      - name: Download actual signed v0.10.62 APK for direct upgrade
+        uses: actions/download-artifact@v4
+        with:
+          name: MY-EARTH-signed-APK
+          run-id: 46566719418
+          github-token: ${{ github.token }}
+          path: previous-1062
+      - name: Download exact signed v0.10.63 candidate APK
+        uses: actions/download-artifact@v4
+        with:
+          name: MY-EARTH-signed-APK
+          run-id: 46625230563
+          github-token: ${{ github.token }}
+          path: candidate-1063
+      - name: Verify exact candidate hash
+        run: echo 'bd70be5e2a8e9e798a16e12ba3979415265f48b06138c278d7e9438154a219b2  candidate-1063/app-release.apk' | sha256sum -c -
+      - name: Compile isolated Android platform-only regression harness
+        env:
+          ANDROID_SIGNING_BUNDLE: ${{ secrets.ANDROID_SIGNING_BUNDLE }}
+        run: |
+          set -euo pipefail
+          sdkmanager "platforms;android-36" "build-tools;36.0.0"
+          export BT="$ANDROID_HOME/build-tools/36.0.0"
+          export AJ="$ANDROID_HOME/platforms/android-36/android.jar"
+          mkdir -p harness-classes harness-dex
+          javac --release 8 -cp "$AJ" -d harness-classes patches/platform-harness/ReleaseHarness.java
+          "$BT/d8" --lib "$AJ" --min-api 26 --output harness-dex $(find harness-classes -name '*.class')
+          "$BT/aapt2" link -I "$AJ" --manifest patches/platform-harness/AndroidManifest.xml -o unsigned-harness.apk
+          (cd harness-dex && zip -q ../unsigned-harness.apk classes.dex)
+          "$BT/zipalign" -f 4 unsigned-harness.apk aligned-harness.apk
+          python3 - <<'PY'
+          import os,base64,subprocess,tempfile
+          from pathlib import Path
+          values=dict(line.split('=',1) for line in os.environ['ANDROID_SIGNING_BUNDLE'].splitlines() if '=' in line)
+          values={k.strip():v.strip() for k,v in values.items()}
+          with tempfile.TemporaryDirectory() as tmp:
+              key=Path(tmp)/'upload-key.jks'
+              key.write_bytes(base64.b64decode(values['keystoreBase64'],validate=True))
+              key.chmod(0o600)
+              env=dict(os.environ, HARNESS_STORE_PW=values['storePassword'], HARNESS_KEY_PW=values['keyPassword'])
+              subprocess.run([os.environ['BT']+'/apksigner','sign','--ks',str(key),'--ks-key-alias',values['keyAlias'],'--ks-pass','env:HARNESS_STORE_PW','--key-pass','env:HARNESS_KEY_PW','--out','platform-test.apk','aligned-harness.apk'],env=env,check=True)
+          PY
+          "$BT/apksigner" verify platform-test.apk
+          "$BT/apksigner" verify candidate-1063/app-release.apk
+          "$BT/apksigner" verify previous-1062/app-release.apk
+          echo 'Isolated platform harness compiled and signed'
+      - name: Android 16 direct upgrade, adaptive zoom and notification identity
+        timeout-minutes: 40
+        run: bash patches/platform-harness/quiet-zoom.sh
+      - name: Capture actual zoom and notification screens
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MY-EARTH-1063-ui-test
+          path: |
+            dashboard-1063-zoom.png
+            dashboard-1063-wide-zoom.png
+            timeline-1063-zoom.png
+            notification-1063.png
+          if-no-files-found: warn
+          retention-days: 30
