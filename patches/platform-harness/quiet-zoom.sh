@@ -122,7 +122,7 @@ run_platform_test() {
   grep -F 'PASS:' "/tmp/my-earth-$mode.txt"
 }
 test -s previous-1062/app-release.apk
-test -s candidate-1063/app-release.apk
+test -s candidate-1064/app-release.apk
 test -s platform-test.apk
 adb install previous-1062/app-release.apk
 launch_check old-1062
@@ -136,12 +136,12 @@ ui_find text "Open my map" tap
 ui_find text SmokeTest check
 adb install platform-test.apk
 run_platform_test seed62
-adb install -r candidate-1063/app-release.apk
+adb install -r candidate-1064/app-release.apk
 sleep 6
 if adb shell dumpsys activity services "$PKG" | grep -F 'isForeground=true'; then
   echo 'FAIL: stopped recording restarted on package replacement'; exit 1
 fi
-echo 'PASS: direct 0.10.62 to 0.10.63 stopped update did not start recording'
+echo 'PASS: direct 0.10.62 to 0.10.64 stopped update did not start recording'
 launch_check direct-upgrade-1062
 run_platform_test verifyPolish
 run_platform_test verifyTimelineRestore
@@ -149,6 +149,11 @@ run_platform_test verifyDepartureAnchor
 launch_check post-storage
 ui_find text SmokeTest check
 ui_find text "Revealed area" check
+ui_find content-desc "App menu" tap
+ui_find text "Open-source licences" tap
+ui_find text "osmdroid 6.1.20" check
+adb exec-out screencap -p > license-1064.png
+ui_find text "Close" tap
 check_zoom() {
   local label="$1" dims w h coords
   dims=$(adb shell wm size | tail -1 | tr -d '\r' | grep -oE '[0-9]+x[0-9]+')
@@ -191,12 +196,12 @@ assert not any(n.get('content-desc') in ('Zoom in','Zoom out') for n in ET.parse
 XMLPY
   echo "PASS: $label idle controls hidden after use"
 }
-check_zoom dashboard-1063-zoom
+check_zoom dashboard-1064-zoom
 adb shell wm size 1440x1552
 adb shell wm density 320
 sleep 4
 ui_find text SmokeTest check
-check_zoom dashboard-1063-wide-zoom
+check_zoom dashboard-1064-wide-zoom
 adb shell wm size reset
 adb shell wm density reset
 sleep 4
@@ -205,7 +210,7 @@ ui_find text "Monthly total" check
 ui_find text "Newly revealed area" check
 ui_find content-desc "Zoom in" check
 ui_find content-desc "Zoom out" check
-adb exec-out screencap -p > timeline-1063-zoom.png
+adb exec-out screencap -p > timeline-1064-zoom.png
 ui_find content-desc "Zoom in" tap
 ui_find content-desc "Zoom out" tap
 adb shell input keyevent 4
@@ -258,7 +263,7 @@ print('PASS: same foreground notification update timestamp across standby and pr
 PY
 adb shell cmd statusbar expand-notifications
 sleep 1
-adb exec-out screencap -p > notification-1063.png
+adb exec-out screencap -p > notification-1064.png
 adb shell cmd statusbar collapse
 adb shell am start -W -n "$ACT"
 ui_find text "Stop recording" tap
@@ -267,4 +272,4 @@ sleep 2
 if adb shell dumpsys activity services "$PKG" | grep -F 'isForeground=true'; then
   echo 'FAIL: explicit stop left foreground recording active'; exit 1
 fi
-echo 'PASS: exact 0.10.63 signed APK direct upgrade, map UI and foreground notification regression'
+echo 'PASS: exact 0.10.64 signed APK direct upgrade, map UI and foreground notification regression'
