@@ -1,0 +1,307 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 80e3502..1f4617f 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -24,8 +24,8 @@ android {
+         applicationId = "com.earthunlock.app"
+         minSdk = 26
+         targetSdk = 36
+-        versionCode = 115
+-        versionName = "0.10.62"
++        versionCode = 116
++        versionName = "0.10.63"
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+     testBuildType = "release"
+diff --git a/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt b/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt
+index 0789f0e..88969d1 100644
+--- a/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt
++++ b/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt
+@@ -241,7 +241,8 @@ class LocationTrackingService : Service() {
+         if (isInStandby == standby) return
+         isInStandby = standby
+         android.util.Log.i("MyEarthTracking", if (standby) "mode=standby" else "mode=precise")
+-        getSystemService(NotificationManager::class.java).notify(41,buildNotification())
++        // The foreground notification describes the recording session, not its GPS sampling mode.
++        // Do not repost it on periodic precision probes or power transitions.
+         sendBroadcast(Intent(ACTION_TRACK_UPDATED).setPackage(packageName).putExtra("modeChanged",true))
+     }
+ 
+@@ -361,8 +362,8 @@ class LocationTrackingService : Service() {
+             this, 1, Intent(this, LocationTrackingService::class.java).setAction(ACTION_STOP),
+             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+         )
+-        return builder.setContentTitle(getString(if (isInStandby) R.string.tracking_standby_title else R.string.tracking_notification_title))
+-            .setContentText(getString(if (isInStandby) R.string.tracking_standby_text else R.string.tracking_notification_text))
++        return builder.setContentTitle(getString(R.string.tracking_notification_title))
++            .setContentText(getString(R.string.tracking_notification_text))
+             .setSilent(true).setOnlyAlertOnce(true).setShowWhen(false)
+             .setPriority(NotificationCompat.PRIORITY_LOW)
+             .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+diff --git a/app/src/main/java/com/earthunlock/app/MainActivity.kt b/app/src/main/java/com/earthunlock/app/MainActivity.kt
+index eb451f3..c89f00f 100644
+--- a/app/src/main/java/com/earthunlock/app/MainActivity.kt
++++ b/app/src/main/java/com/earthunlock/app/MainActivity.kt
+@@ -37,6 +37,7 @@ import org.osmdroid.events.ZoomEvent
+ import org.osmdroid.tileprovider.tilesource.TileSourceFactory
+ import org.osmdroid.util.GeoPoint
+ import org.osmdroid.views.MapView
++import org.osmdroid.views.CustomZoomButtonsController
+ import org.osmdroid.views.overlay.Marker
+ import org.osmdroid.views.overlay.gestures.RotationGestureOverlay
+ import java.util.Locale
+@@ -53,6 +54,33 @@ class MainActivity : Activity() {
+     private lateinit var recordActionButton: Button
+     private var startRequestedAt = 0L
+     private val dashboardHandler = android.os.Handler(android.os.Looper.getMainLooper())
++    private lateinit var mainZoomControls: LinearLayout
++    private val hideMainZoom = Runnable {
++        if (::mainZoomControls.isInitialized) {
++            mainZoomControls.animate().alpha(0f).setDuration(500L).withEndAction {
++                mainZoomControls.visibility = android.view.View.GONE
++            }.start()
++        }
++    }
++
++    private fun showMainZoom(scheduleHide: Boolean = true) {
++        if (!::mainZoomControls.isInitialized) return
++        dashboardHandler.removeCallbacks(hideMainZoom)
++        mainZoomControls.animate().cancel()
++        mainZoomControls.alpha = 1f
++        mainZoomControls.visibility = android.view.View.VISIBLE
++        val accessibility = getSystemService(android.view.accessibility.AccessibilityManager::class.java)
++        if (scheduleHide && accessibility?.isTouchExplorationEnabled != true)
++            dashboardHandler.postDelayed(hideMainZoom, 3500L)
++    }
++
++    private fun resetMainZoom() {
++        dashboardHandler.removeCallbacks(hideMainZoom)
++        if (::mainZoomControls.isInitialized) {
++            mainZoomControls.animate().cancel()
++            mainZoomControls.visibility = android.view.View.GONE
++        }
++    }
+     private val dashboardStatusPoll = object : Runnable {
+         override fun run() {
+             refreshTrackingStatus()
+@@ -189,6 +217,7 @@ class MainActivity : Activity() {
+         headerCard.addView(options, LinearLayout.LayoutParams(dp(48), dp(48)))
+         map = MapView(this).apply {
+             setTileSource(TileSourceFactory.MAPNIK); setMultiTouchControls(true)
++            zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
+             controller.setZoom(17.0); controller.setCenter(GeoPoint(36.5, 127.8))
+             layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+         }
+@@ -250,7 +279,10 @@ class MainActivity : Activity() {
+             }
+         }
+         // Keep the map uncluttered: show the small north-reset control only after rotation.
++        // Native branded zoom buttons follow the original touch-to-show / idle-to-hide behavior.
+         map.setOnTouchListener { _, event ->
++            showMainZoom(scheduleHide = event.actionMasked == android.view.MotionEvent.ACTION_UP ||
++                event.actionMasked == android.view.MotionEvent.ACTION_CANCEL)
+             when (event.actionMasked) {
+                 android.view.MotionEvent.ACTION_DOWN -> {
+                     touchStartX = event.x
+@@ -403,7 +435,25 @@ class MainActivity : Activity() {
+         panel.addView(recordToolsColumn, LinearLayout.LayoutParams(dp(controlWidth), -2).apply {
+             marginStart = dp(8)
+         })
+-        root.addView(panel, FrameLayout.LayoutParams(
++        mainZoomControls = createMapZoomControls(this,
++            { showMainZoom(); map.controller.zoomIn() },
++            { showMainZoom(); map.controller.zoomOut() })
++        mainZoomControls.visibility = android.view.View.GONE
++        // Use a real vertical layout, not a hard-coded footer height. The panel
++        // and zoom buttons retain their separation as text, insets and size change.
++        val bottomDock = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
++        if (sidePanel) {
++            // Existing landscape sidebar: keep the buttons inside the map, not over the sidebar.
++            mapFrame.addView(mainZoomControls, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
++                marginEnd = dp(12); bottomMargin = dp(12)
++            })
++        } else {
++            bottomDock.addView(mainZoomControls, LinearLayout.LayoutParams(-2, -2).apply {
++                gravity = Gravity.END; bottomMargin = dp(10)
++            })
++        }
++        bottomDock.addView(panel, LinearLayout.LayoutParams(-1, -2))
++        root.addView(bottomDock, FrameLayout.LayoutParams(
+             if (sidePanel) dp(panelWidth) else -1,
+             -2,
+             Gravity.BOTTOM or Gravity.END
+@@ -1529,6 +1579,7 @@ class MainActivity : Activity() {
+         refreshFog()
+     }
+     override fun onStop() {
++        resetMainZoom()
+         dashboardHandler.removeCallbacks(dashboardStatusPoll)
+         cancelPendingFogRefresh()
+         if (receiverRegistered) { unregisterReceiver(trackingReceiver); receiverRegistered = false }
+@@ -1546,6 +1597,7 @@ class MainActivity : Activity() {
+     }
+     override fun onPause() { if (::map.isInitialized) { saveMapViewport(); map.onPause() }; super.onPause() }
+     override fun onDestroy() {
++        resetMainZoom()
+         dashboardHandler.removeCallbacks(dashboardStatusPoll)
+         zoomAnimator?.cancel()
+         orientationAnimator?.cancel()
+diff --git a/app/src/main/java/com/earthunlock/app/MapZoomControls.kt b/app/src/main/java/com/earthunlock/app/MapZoomControls.kt
+new file mode 100644
+index 0000000..faf3085
+--- /dev/null
++++ b/app/src/main/java/com/earthunlock/app/MapZoomControls.kt
+@@ -0,0 +1,42 @@
++package com.earthunlock.app
++
++import android.content.Context
++import android.content.res.ColorStateList
++import android.graphics.Color
++import android.graphics.drawable.GradientDrawable
++import android.graphics.drawable.RippleDrawable
++import android.widget.Button
++import android.widget.LinearLayout
++
++/** The same native 48dp map controls on the dashboard and timeline. */
++internal fun createMapZoomControls(
++    context: Context, zoomIn: () -> Unit, zoomOut: () -> Unit
++): LinearLayout {
++    fun dp(n: Int) = (n * context.resources.displayMetrics.density + .5f).toInt()
++    fun button(symbol: String, desc: Int, click: () -> Unit) = Button(context).apply {
++        text = symbol
++        contentDescription = context.getString(desc)
++        isAllCaps = false
++        textSize = 23f
++        setTextColor(Color.rgb(47, 103, 77))
++        setPadding(0, 0, 0, 0)
++        minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
++        backgroundTintList = null
++        stateListAnimator = null
++        background = RippleDrawable(
++            ColorStateList.valueOf(Color.argb(40, 47, 103, 77)),
++            GradientDrawable().apply {
++                setColor(Color.argb(246, 255, 255, 255))
++                cornerRadius = dp(12).toFloat()
++            }, null)
++        elevation = dp(2).toFloat()
++        setOnClickListener { click() }
++    }
++    return LinearLayout(context).apply {
++        orientation = LinearLayout.VERTICAL
++        addView(button("+", R.string.timeline_zoom_in, zoomIn),
++            LinearLayout.LayoutParams(dp(48), dp(48)))
++        addView(button("−", R.string.timeline_zoom_out, zoomOut),
++            LinearLayout.LayoutParams(dp(48), dp(48)).apply { topMargin = dp(5) })
++    }
++}
+diff --git a/app/src/main/java/com/earthunlock/app/TimelineActivity.kt b/app/src/main/java/com/earthunlock/app/TimelineActivity.kt
+index 5576e60..6859bbe 100644
+--- a/app/src/main/java/com/earthunlock/app/TimelineActivity.kt
++++ b/app/src/main/java/com/earthunlock/app/TimelineActivity.kt
+@@ -1,14 +1,12 @@
+ package com.earthunlock.app
+ 
+ import android.app.Activity
+-import android.content.res.ColorStateList
+ import android.content.Context
+ import android.content.Intent
+ import android.graphics.Color
+ import android.graphics.Typeface
+ import android.graphics.Rect
+ import android.graphics.drawable.GradientDrawable
+-import android.graphics.drawable.RippleDrawable
+ import android.text.Layout
+ import android.net.Uri
+ import android.os.Bundle
+@@ -207,23 +205,8 @@ class TimelineActivity : Activity() {
+         mapFrame.addView(map, FrameLayout.LayoutParams(-1, -1))
+         // Replace the library's large bottom-centre controls. 48dp touch
+         // targets, individually labelled, still support one-handed zoom.
+-        zoomControls = LinearLayout(this).apply {
+-            orientation = LinearLayout.VERTICAL
+-            visibility = View.GONE
+-        }
+-        fun zoomControl(symbol: String, desc: Int, click: () -> Unit) =
+-            control(symbol, desc, click).apply {
+-                textSize = 23f
+-                setTextColor(green)
+-                background = RippleDrawable(
+-                    ColorStateList.valueOf(Color.argb(40, 47, 103, 77)),
+-                    shape(Color.argb(246, 255, 255, 255), 12), null)
+-                elevation = dp(2).toFloat()
+-            }
+-        zoomControls.addView(zoomControl("+", R.string.timeline_zoom_in) { map.controller.zoomIn() },
+-            widthHeight(dp(48), dp(48)))
+-        zoomControls.addView(zoomControl("−", R.string.timeline_zoom_out) { map.controller.zoomOut() },
+-            widthHeight(dp(48), dp(48)).apply { topMargin = dp(5) })
++        zoomControls = createMapZoomControls(this, { map.controller.zoomIn() }, { map.controller.zoomOut() })
++        zoomControls.visibility = View.GONE
+         mapFrame.addView(zoomControls, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
+             bottomMargin = dp(10); marginEnd = dp(10)
+         })
+diff --git a/scripts/verify-play-release-policy.py b/scripts/verify-play-release-policy.py
+index 71ec8bd..7fa34dd 100644
+--- a/scripts/verify-play-release-policy.py
++++ b/scripts/verify-play-release-policy.py
+@@ -57,8 +57,8 @@ assert restore.index("FirebaseBackupManager.setEnabled(this, false)") < restore.
+ 
+ 
+ assert 'collection("exploration_backups").document(user.uid).collection("chunks")' in manager
+-assert 'versionCode = 115' in gradle
+-assert 'versionName = "0.10.62"' in gradle
++assert 'versionCode = 116' in gradle
++assert 'versionName = "0.10.63"' in gradle
+ assert 'isMinifyEnabled = true' in gradle
+ assert 'isShrinkResources = true' in gradle
+ assert 'proguard-android-optimize.txt' in gradle
+diff --git a/scripts/verify-v1060-stability.py b/scripts/verify-v1060-stability.py
+index 76e18c9..3f55671 100644
+--- a/scripts/verify-v1060-stability.py
++++ b/scripts/verify-v1060-stability.py
+@@ -9,7 +9,7 @@ assert 'PRIORITY_BALANCED_POWER_ACCURACY' in s and 'setDurationMillis(90_000L)'
+ assert 'TYPE_SIGNIFICANT_MOTION' in s and 'cancelTriggerSensor' in s
+ assert 'handler.removeCallbacks(powerCheck)' in s and 'requestGeneration++' in s
+ assert 'setSilent(true).setOnlyAlertOnce(true).setShowWhen(false)' in s
+-assert 'startForeground(41' in s and '.notify(41,' in s
++assert 'startForeground(41' in s and '.notify(41,' not in s
+ assert 'movementFilter.pause()' in s and 'movementFilter.accept(sample)' in s
+ assert s.index('if (power.standby)') < s.index('movementFilter.accept(sample)')
+ assert 'store.recordAndReveal(point, 12.0)' in s
+diff --git a/scripts/verify-v1061-continuity.py b/scripts/verify-v1061-continuity.py
+index 80eae09..78017b2 100644
+--- a/scripts/verify-v1061-continuity.py
++++ b/scripts/verify-v1061-continuity.py
+@@ -6,7 +6,7 @@ p=(src/"TrackingPowerPolicy.kt").read_text()
+ f=(src/"PreciseMovementFilter.kt").read_text()
+ db=(src/"TrackStore.kt").read_text()
+ gradle=Path("app/build.gradle.kts").read_text()
+-assert "versionCode = 115" in gradle and 'versionName = "0.10.62"' in gradle
++assert "versionCode = 116" in gradle and 'versionName = "0.10.63"' in gradle
+ assert '540_000L' not in p and '480_000L' in p
+ assert 'fast -> 3_000L; precise -> 7_000L; else -> 15_000L' in s
+ assert 'power.canHold(now())' in s and 'power.beginHold()' in s and 'power.moving(now())' in s
+diff --git a/scripts/verify-v1063-ui.py b/scripts/verify-v1063-ui.py
+new file mode 100644
+index 0000000..60922e5
+--- /dev/null
++++ b/scripts/verify-v1063-ui.py
+@@ -0,0 +1,19 @@
++from pathlib import Path
++root=Path('app/src/main/java/com/earthunlock/app')
++service=(root/'LocationTrackingService.kt').read_text()
++main=(root/'MainActivity.kt').read_text()
++timeline=(root/'TimelineActivity.kt').read_text()
++controls=(root/'MapZoomControls.kt').read_text()
++assert '.notify(' not in service, 'Recording session must not repost its notification'
++assert service.count('startForeground(')==2 and 'if (isRunning) return true' in service
++assert 'setSilent(true).setOnlyAlertOnce(true).setShowWhen(false)' in service
++assert 'setContentTitle(getString(R.string.tracking_notification_title))' in service
++assert 'setContentText(getString(R.string.tracking_notification_text))' in service
++assert 'CustomZoomButtonsController.Visibility.NEVER' in main
++assert 'createMapZoomControls(this,' in main and 'createMapZoomControls(this,' in timeline
++assert main.index('bottomDock.addView(mainZoomControls') < main.index('bottomDock.addView(panel')
++assert 'dp(48), dp(48)' in controls and 'orientation = LinearLayout.VERTICAL' in controls
++assert 'Color.rgb(47, 103, 77)' in controls
++assert 'map.controller.zoomIn()' in main and 'map.controller.zoomOut()' in main
++assert 'resetMainZoom()' in main and 'postDelayed(hideMainZoom, 3500L)' in main
++print('PASS: v1063 single-session notification and shared adaptive zoom controls')
