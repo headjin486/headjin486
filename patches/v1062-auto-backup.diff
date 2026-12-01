@@ -112,7 +112,7 @@ index 0000000..85b4963
 +    }
 +}
 diff --git a/app/src/main/java/com/earthunlock/app/FirebaseBackupManager.kt b/app/src/main/java/com/earthunlock/app/FirebaseBackupManager.kt
-index 92334be..eafcf22 100644
+index 92334be..21cc42e 100644
 --- a/app/src/main/java/com/earthunlock/app/FirebaseBackupManager.kt
 +++ b/app/src/main/java/com/earthunlock/app/FirebaseBackupManager.kt
 @@ -39,6 +39,7 @@ object FirebaseBackupManager {
@@ -139,7 +139,7 @@ index 92334be..eafcf22 100644
      }
  
      private fun canSync(context: Context,uid: String,full: Boolean = false): Boolean =
-@@ -126,56 +130,77 @@ object FirebaseBackupManager {
+@@ -126,60 +130,80 @@ object FirebaseBackupManager {
              return
          }
          worker.execute {
@@ -244,8 +244,7 @@ index 92334be..eafcf22 100644
 +            mapCompleted = true
 +            if (full) {
 +                check(canSync(context,uid,true))
-+                syncTimeline(context,uid,chunks,store,onStatus)
-+                onStatus(context.getString(R.string.backup_full_success))
++                onStatus(context.getString(syncTimeline(context,uid,chunks,store,onStatus)))
 +            } else {
 +                onStatus(context.getString(R.string.backup_success,localCells.size,missingCells.size,cloudCells.size,restored))
 +            }
@@ -260,7 +259,33 @@ index 92334be..eafcf22 100644
          }
      }
  
-@@ -213,7 +238,7 @@ object FirebaseBackupManager {
+-    private fun syncTimeline(context: Context,uid: String,chunks: CollectionReference,store: TrackStore,onStatus: (String) -> Unit) {
++    private fun syncTimeline(context: Context,uid: String,chunks: CollectionReference,store: TrackStore,onStatus: (String) -> Unit): Int {
+         check(canSync(context,uid,true))
+         onStatus(context.getString(R.string.backup_timeline_progress))
+         val user = checkNotNull(FirebaseAuth.getInstance().currentUser)
+@@ -188,6 +212,9 @@ object FirebaseBackupManager {
+         waitFor(user.getIdToken(true))
+         val origin = store.timelineOrigin()
+         val upper = store.timelineBackupUpper()
++        val status = chunks.document("_timeline_backup_status")
++        val previousSuccess = waitFor(status.get(Source.SERVER)).getTimestamp("updatedAt")
++        var hasUnconfirmedRestore = false
+         val covered = TimelineCoverage()
+         var cursor: DocumentSnapshot? = null
+         while (true) {
+@@ -203,6 +230,10 @@ object FirebaseBackupManager {
+                 val count = checkNotNull(doc.getLong("recordCount"))
+                 check(count in 1L..TimelineBackupCodec.MAX_RECORDS.toLong())
+                 val records = TimelineBackupCodec.decode(payload,count.toInt())
++                val writtenAt = checkNotNull(doc.getTimestamp("updatedAt"))
++                if ((previousSuccess == null || writtenAt > previousSuccess) && records.any { it.source != origin }) {
++                    hasUnconfirmedRestore = true
++                }
+                 store.mergeTimelineBackup(records)
+                 records.filter { it.source == origin }.forEach { covered.add(it.sequence) }
+             }
+@@ -213,7 +244,7 @@ object FirebaseBackupManager {
          while (after < upper) {
              check(canSync(context,uid,true))
              val page = store.timelineBackupPage(after,upper)
@@ -269,6 +294,22 @@ index 92334be..eafcf22 100644
              after = page.last().sequence
              val missing = page.filterNot { it.sequence in covered }
              if (missing.isEmpty()) continue
+@@ -230,12 +261,14 @@ object FirebaseBackupManager {
+                 true
+             })
+         }
+-        val status = chunks.document("_timeline_backup_status")
++        if (upper == 0L && cursor == null) return R.string.backup_no_footsteps
++        if (hasUnconfirmedRestore) return R.string.backup_unconfirmed_restore
+         waitFor(FirebaseFirestore.getInstance().runTransaction { tx ->
+             check(canSync(context,uid,true))
+             tx.set(status,mapOf("kind" to "timeline_backup_status","updatedAt" to FieldValue.serverTimestamp()))
+             true
+         })
++        return R.string.backup_full_success
+     }
+ 
+     /** Delete only this user's cloud backup documents; local SQLite data is untouched. */
 diff --git a/app/src/main/java/com/earthunlock/app/MainActivity.kt b/app/src/main/java/com/earthunlock/app/MainActivity.kt
 index 4bccbe1..eb451f3 100644
 --- a/app/src/main/java/com/earthunlock/app/MainActivity.kt
@@ -282,7 +323,7 @@ index 4bccbe1..eb451f3 100644
          refreshLatestSavedPosition()
          refreshFog()
 diff --git a/app/src/main/res/values-ja/strings.xml b/app/src/main/res/values-ja/strings.xml
-index 76e91be..90c0707 100644
+index 76e91be..b5a1b4b 100644
 --- a/app/src/main/res/values-ja/strings.xml
 +++ b/app/src/main/res/values-ja/strings.xml
 @@ -115,7 +115,7 @@
@@ -308,8 +349,16 @@ index 76e91be..90c0707 100644
      <string name="backup_full_success">バックアップ完了：地図と足あとを同期しました。</string>
      <string name="backup_full_partial">地図のバックアップは完了しましたが、足あとは完了していません。接続後に再試行してください。</string>
      <string name="backup_sync_failed">バックアップを完了できませんでした。通信とアカウントを確認して再試行してください。</string>
+@@ -239,4 +239,6 @@
+     <string name="dashboard_standby">● 省電力待機中</string>
+     <string name="backup_scope_short_map">バックアップ範囲 · 地図のみ</string>
+     <string name="backup_scope_short_full">バックアップ範囲 · 地図と足あと</string>
++    <string name="backup_no_footsteps">地図を同期しました。端末とクラウドに足あとがありません。</string>
++    <string name="backup_unconfirmed_restore">保存済みの足あとを統合しました。元の端末のバックアップ完了は確認できません。</string>
+ </resources>
+\ No newline at end of file
 diff --git a/app/src/main/res/values-ko/strings.xml b/app/src/main/res/values-ko/strings.xml
-index a5fa022..01fa8d5 100644
+index a5fa022..5aa5ad6 100644
 --- a/app/src/main/res/values-ko/strings.xml
 +++ b/app/src/main/res/values-ko/strings.xml
 @@ -43,7 +43,7 @@
@@ -335,8 +384,16 @@ index a5fa022..01fa8d5 100644
      <string name="backup_full_success">백업 완료: 지도와 발자취가 동기화되었습니다.</string>
      <string name="backup_full_partial">지도 백업은 완료했지만 발자취 백업은 완료하지 못했습니다. 연결 후 다시 시도해 주세요.</string>
      <string name="backup_sync_failed">백업을 완료하지 못했습니다. 네트워크와 계정을 확인한 후 다시 시도해 주세요.</string>
+@@ -238,4 +238,6 @@
+     <string name="dashboard_standby">● 절전 대기 중</string>
+     <string name="backup_scope_short_map">백업 범위 · 지도만</string>
+     <string name="backup_scope_short_full">백업 범위 · 지도 + 발자취</string>
++    <string name="backup_no_footsteps">지도를 동기화했습니다. 기기와 클라우드에 발자취 기록이 없습니다.</string>
++    <string name="backup_unconfirmed_restore">저장된 발자취를 병합했습니다. 원래 기기의 전체 백업 완료 여부는 확인되지 않았습니다.</string>
+ </resources>
+\ No newline at end of file
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index ee5c100..6287a1b 100644
+index ee5c100..30a1ace 100644
 --- a/app/src/main/res/values/strings.xml
 +++ b/app/src/main/res/values/strings.xml
 @@ -43,7 +43,7 @@
@@ -362,6 +419,14 @@ index ee5c100..6287a1b 100644
      <string name="backup_full_success">Backup complete: map and footsteps synchronized.</string>
      <string name="backup_full_partial">Map backup completed, but footsteps backup could not finish. Retry when connected.</string>
      <string name="backup_sync_failed">Backup could not finish. Check your connection and account, then try again.</string>
+@@ -238,4 +238,6 @@
+     <string name="dashboard_standby">● Standby</string>
+     <string name="backup_scope_short_map">Backup scope · Map only</string>
+     <string name="backup_scope_short_full">Backup scope · Map + footsteps</string>
++    <string name="backup_no_footsteps">Map synced. Neither this device nor the cloud contains footsteps.</string>
++    <string name="backup_unconfirmed_restore">Available footsteps were merged. The source device has not confirmed a complete backup.</string>
+ </resources>
+\ No newline at end of file
 diff --git a/scripts/verify-play-release-policy.py b/scripts/verify-play-release-policy.py
 index 392067b..71ec8bd 100644
 --- a/scripts/verify-play-release-policy.py
