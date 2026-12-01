@@ -153,13 +153,13 @@ public final class ReleaseHarness extends Instrumentation {
                 require("0.10.60".equals(version),"live update test version mismatch");
                 try (SQLiteOpenHelper st = open()) {
                     try (Cursor c=st.getReadableDatabase().rawQuery("SELECT COUNT(*) FROM points WHERE lat BETWEEN 36.2504 AND 36.2508 AND lon BETWEEN 128.4704 AND 128.4708",null)) {
-                        require(c.moveToFirst() && c.getInt(0)>0,"No fresh fix persisted after package replacement");
+                        require(c.moveToFirst() && c.getInt(0)>=2,"Fewer than two fresh fixes persisted after package replacement");
                     }
                 }
                 SharedPreferences pref=ctx.getSharedPreferences("my_earth_recording_resume",Context.MODE_PRIVATE);
                 require(!pref.getBoolean("recording_requested",true),"Explicit stop not persisted");
                 require(pref.getBoolean("boot_resume_opt_in_v1",false),"Opt-in lost");
-                result.putString("stream","\nPASS: real upgrade persisted new GPS fix and explicit stop\n");
+                result.putString("stream","\nPASS: real upgrade persisted multiple fresh GPS fixes and explicit stop\n");
             } else if ("verifyRebootFix".equals(mode)) {
                 require("0.10.60".equals(version),"reboot test version mismatch");
                 verifyRebootFix();
