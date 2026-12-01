@@ -122,7 +122,7 @@ run_platform_test() {
   grep -F 'PASS:' "/tmp/my-earth-$mode.txt"
 }
 test -s previous-1058/app-release.apk
-test -s candidate-1061/app-release.apk
+test -s candidate-1062/app-release.apk
 test -s platform-test.apk
 adb install previous-1058/app-release.apk
 launch_check old-1058
@@ -136,12 +136,12 @@ ui_find text "Open my map" tap
 ui_find text SmokeTest check
 adb install platform-test.apk
 run_platform_test seed58
-adb install -r candidate-1061/app-release.apk
+adb install -r candidate-1062/app-release.apk
 sleep 6
 if adb shell dumpsys activity services "$PKG" | grep -F 'isForeground=true'; then
   echo 'FAIL: stopped recording restarted on package replacement'; exit 1
 fi
-echo 'PASS: direct 0.10.58 to 0.10.61 stopped update did not start recording'
+echo 'PASS: direct 0.10.58 to 0.10.62 stopped update did not start recording'
 launch_check direct-upgrade-1058
 run_platform_test verifyPolish
 run_platform_test verifyTimelineRestore
@@ -163,15 +163,15 @@ record=one('text','Start recording')
 assert timeline[0]>area[0] and record[0]==timeline[0] and record[1]>=timeline[3], 'Expected stacked right-side controls'
 assert not any(n.get('content-desc')=='Account and backup' for n in nodes), 'Duplicate account entry on main screen'
 XMLPY
-adb exec-out screencap -p > dashboard-1061.png
+adb exec-out screencap -p > dashboard-1062.png
 ui_find content-desc "App menu" tap
 ui_find text "My profile" check
 ui_find text "Account and backup" check
 ui_find text "Location and recording" check
 ui_find text "Language" check
 ui_find text "Privacy policy" check
-ui_find text "App version 0.10.61" check
-adb exec-out screencap -p > menu-1061-en.png
+ui_find text "App version 0.10.62" check
+adb exec-out screencap -p > menu-1062-en.png
 ui_find text "Account and backup" tap
 ui_find text "Google account" check
 ui_find text "Cloud backup" check
@@ -179,7 +179,7 @@ ui_find text "Connect Google account" check
 ui_find text "Cloud backup: OFF" check
 ui_find text "Google account: not connected" check
 ui_find text "Backup scope · Map only" check
-adb exec-out screencap -p > account-1061-en.png
+adb exec-out screencap -p > account-1062-en.png
 ui_find text "Backup scope · Map only" tap
 ui_find text "Footsteps are not currently synchronized" check
 ui_find text "Close" tap
@@ -209,7 +209,7 @@ ui_find text "Newly revealed area" check
 ui_find content-desc "OpenStreetMap contributors" check
 ui_find content-desc "Zoom in" check
 ui_find content-desc "Zoom out" check
-adb exec-out screencap -p > timeline-1061.png
+adb exec-out screencap -p > timeline-1062.png
 ui_find content-desc "Zoom in" tap
 ui_find content-desc "Zoom out" tap
 ui_find content-desc "About timeline records" tap
@@ -231,7 +231,7 @@ sleep 4
 ui_find text "Monthly total" check
 ui_find text "Newly revealed area" check
 ui_find content-desc "OpenStreetMap contributors" check
-adb exec-out screencap -p > timeline-1061-wide.png
+adb exec-out screencap -p > timeline-1062-wide.png
 python3 - <<'XMLPY'
 import xml.etree.ElementTree as ET
 root=ET.parse('/tmp/my-earth-smoke.xml')
@@ -269,9 +269,9 @@ root=ET.parse('/tmp/my-earth-smoke.xml')
 scrolls=[n for n in root.iter('node') if n.get('class')=='android.widget.ScrollView']
 assert scrolls and all(n.get('scrollable')=='false' for n in scrolls), 'Six-week unfolded timeline still scrolls'
 XMLPY
-adb exec-out screencap -p > timeline-1061-wide-six-weeks.png
+adb exec-out screencap -p > timeline-1062-wide-six-weeks.png
 adb shell input keyevent 4
-adb exec-out screencap -p > dashboard-1061-wide.png
+adb exec-out screencap -p > dashboard-1062-wide.png
 adb shell wm size reset
 adb shell wm density reset
 sleep 4
@@ -320,7 +320,7 @@ adb uninstall com.earthunlock.releaseharness
 launch_check post-drive
 ui_find content-desc "My footsteps" tap
 ui_find text "Newly revealed area" check
-adb exec-out screencap -p > timeline-1061-parking-route.png
+adb exec-out screencap -p > timeline-1062-parking-route.png
 adb shell input keyevent 4
 # Cold, stationary/no confirmed trip should still enter deep standby after 60 seconds.
 ui_find text "Start recording" tap
@@ -347,7 +347,7 @@ foreground_running() {
   adb shell dumpsys activity services "$PKG" | grep -F 'isForeground=true' >/dev/null
 }
 test -s previous-1058/app-release.apk
-test -s candidate-1061/app-release.apk
+test -s candidate-1062/app-release.apk
 test -s platform-test.apk
 # Update while recording on the actual previous signed build. Do not open the
 # candidate until Android has restarted the foreground service itself.
@@ -373,7 +373,7 @@ adb emu geo fix 128.4701 36.2501
 sleep 7
 foreground_running
 adb shell input keyevent 3
-adb install -r candidate-1061/app-release.apk
+adb install -r candidate-1062/app-release.apk
 for n in $(seq 1 30); do
   if foreground_running; then break; fi
   sleep 2
@@ -395,4 +395,4 @@ ui_find text "Start recording" check
 adb install platform-test.apk
 run_platform_test verifyUpdateFix
 adb uninstall com.earthunlock.releaseharness
-echo "PASS: exact 0.10.61 signed APK active-update GPS regression"
+echo "PASS: exact 0.10.62 signed APK active-update GPS regression"

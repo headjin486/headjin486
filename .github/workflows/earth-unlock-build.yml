@@ -2,7 +2,7 @@ name: MY EARTH Android Build
 
 on:
   push:
-    branches: [my-earth-v1061-gps-continuity]
+    branches: [my-earth-v1062-auto-backup]
     paths:
       - 'EarthExplorerAndroid_MVP_v0.7.4_Source.zip'
       - '.github/workflows/earth-unlock-build.yml'
@@ -15,7 +15,7 @@ permissions:
   contents: read
   actions: read
 
-# MY EARTH release pipeline: source ZIP + ordered patches; release candidate v0.10.61
+# MY EARTH release pipeline: source ZIP + ordered patches; release candidate v0.10.62
 jobs:
   firebase-rules:
     runs-on: ubuntu-latest
@@ -257,6 +257,9 @@ jobs:
         run: python patches/apply_v1060_motion_stability.py source
       - name: Apply v0.10.61 GPS resume and route continuity
         run: python patches/apply_v1061_gps_continuity.py source
+      - name: Apply v0.10.62 persistent automatic backup
+        working-directory: source
+        run: patch -p1 --batch --forward --fuzz=0 < ../patches/v1062-auto-backup.diff
       - name: Verify continuity and motion, notification and adaptive layout safeguards
         working-directory: source
         run: |
@@ -284,8 +287,8 @@ jobs:
           grep -F 'applicationId = "com.earthunlock.app"' "$GRADLE"
           grep -F 'compileSdk = 36' "$GRADLE"
           grep -F 'targetSdk = 36' "$GRADLE"
-          grep -F 'versionCode = 114' "$GRADLE"
-          grep -F 'versionName = "0.10.61"' "$GRADLE"
+          grep -F 'versionCode = 115' "$GRADLE"
+          grep -F 'versionName = "0.10.62"' "$GRADLE"
           grep -F 'android:foregroundServiceType="location"' "$MANIFEST"
           grep -F 'android:usesCleartextTraffic="false"' "$MANIFEST"
           grep -F 'android.permission.ACCESS_BACKGROUND_LOCATION' "$MANIFEST"
@@ -362,8 +365,8 @@ jobs:
           path: previous-1058
       - name: Stage exact signed candidate APK
         run: |
-          mkdir -p candidate-1061
-          cp source/app/build/outputs/apk/release/app-release.apk candidate-1061/app-release.apk
+          mkdir -p candidate-1062
+          cp source/app/build/outputs/apk/release/app-release.apk candidate-1062/app-release.apk
       - name: Compile isolated Android platform-only regression harness
         env:
           ANDROID_SIGNING_BUNDLE: ${{ secrets.ANDROID_SIGNING_BUNDLE }}
@@ -391,7 +394,7 @@ jobs:
               subprocess.run([os.environ['BT']+'/apksigner','sign','--ks',str(key),'--ks-key-alias',values['keyAlias'],'--ks-pass','env:HARNESS_STORE_PW','--key-pass','env:HARNESS_KEY_PW','--out','platform-test.apk','aligned-harness.apk'],env=env,check=True)
           PY
           "$BT/apksigner" verify platform-test.apk
-          "$BT/apksigner" verify candidate-1061/app-release.apk
+          "$BT/apksigner" verify candidate-1062/app-release.apk
           "$BT/apksigner" verify previous-1058/app-release.apk
           echo 'Isolated platform harness compiled and signed'
       - name: Android 16 direct upgrade, five-minute parking, adaptive layout and live update
@@ -403,12 +406,12 @@ jobs:
         with:
           name: MY-EARTH-timeline-test
           path: |
-            timeline-1061.png
-            timeline-1061-wide.png
-            timeline-1061-wide-six-weeks.png
-            timeline-1061-parking-route.png
-            dashboard-1061.png
-            account-1061-en.png
-            menu-1061-en.png
+            timeline-1062.png
+            timeline-1062-wide.png
+            timeline-1062-wide-six-weeks.png
+            timeline-1062-parking-route.png
+            dashboard-1062.png
+            account-1062-en.png
+            menu-1062-en.png
           if-no-files-found: warn
           retention-days: 30

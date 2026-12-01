@@ -1,0 +1,392 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index ef76d19..80e3502 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -24,8 +24,8 @@ android {
+         applicationId = "com.earthunlock.app"
+         minSdk = 26
+         targetSdk = 36
+-        versionCode = 114
+-        versionName = "0.10.61"
++        versionCode = 115
++        versionName = "0.10.62"
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+     testBuildType = "release"
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 21b08e7..a1d84cc 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -7,6 +7,7 @@
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
++    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+     <application
+         android:allowBackup="false"
+         android:label="@string/app_name"
+@@ -14,6 +15,7 @@
+         android:roundIcon="@mipmap/ic_launcher"
+         android:theme="@style/AppTheme"
+         android:usesCleartextTraffic="false">
++        <service android:name=".BackupJob" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
+         <activity android:name=".TimelineActivity" android:exported="false" />
+         <activity
+             android:name=".PrivacyPolicyActivity"
+diff --git a/app/src/main/java/com/earthunlock/app/BackupJob.kt b/app/src/main/java/com/earthunlock/app/BackupJob.kt
+new file mode 100644
+index 0000000..85b4963
+--- /dev/null
++++ b/app/src/main/java/com/earthunlock/app/BackupJob.kt
+@@ -0,0 +1,72 @@
++package com.earthunlock.app
++
++import android.app.job.JobInfo
++import android.app.job.JobParameters
++import android.app.job.JobScheduler
++import android.app.job.JobService
++import android.content.ComponentName
++import android.content.Context
++import android.os.Handler
++import android.os.Looper
++import java.util.concurrent.Executors
++import java.util.concurrent.Future
++
++class BackupJob : JobService() {
++    companion object {
++        private const val PERIODIC = 6210
++        private const val RETRY = 6211
++        private const val SIX_HOURS = 6L * 60 * 60 * 1000
++        private const val FIVE_MINUTES = 5L * 60 * 1000
++
++        fun ensureScheduled(context: Context) = enqueue(context, PERIODIC)
++        fun retry(context: Context) = enqueue(context, RETRY)
++
++        private fun enqueue(context: Context, id: Int) {
++            val scheduler = context.getSystemService(JobScheduler::class.java)
++            if (scheduler.getPendingJob(id) != null) return
++            val job = JobInfo.Builder(id, ComponentName(context, BackupJob::class.java))
++                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
++                .setPersisted(true)
++                .setBackoffCriteria(FIVE_MINUTES, JobInfo.BACKOFF_POLICY_EXPONENTIAL)
++            if (id == PERIODIC) job.setPeriodic(SIX_HOURS) else job.setMinimumLatency(FIVE_MINUTES)
++            if (scheduler.schedule(job.build()) != JobScheduler.RESULT_SUCCESS)
++                android.util.Log.w("MyEarthBackup", "Unable to schedule backup")
++        }
++
++        fun cancel(context: Context) {
++            val scheduler = context.getSystemService(JobScheduler::class.java)
++            scheduler.cancel(PERIODIC)
++            scheduler.cancel(RETRY)
++        }
++    }
++
++    private val executor = Executors.newSingleThreadExecutor()
++    private val main = Handler(Looper.getMainLooper())
++    private val running = mutableMapOf<JobParameters, Future<*>>()
++
++    override fun onStartJob(params: JobParameters): Boolean {
++        running[params] = executor.submit {
++            val success = try {
++                FirebaseBackupManager.runScheduled(applicationContext)
++            } catch (error: Exception) {
++                android.util.Log.w("MyEarthBackup", "Job failed: " + error.javaClass.simpleName)
++                false
++            }
++            main.post {
++                if (running.remove(params) != null) jobFinished(params, !success)
++            }
++        }
++        return true
++    }
++
++    override fun onStopJob(params: JobParameters): Boolean {
++        running.remove(params)?.cancel(true)
++        return FirebaseBackupManager.isTimelineEnabled(this)
++    }
++
++    override fun onDestroy() {
++        running.clear()
++        executor.shutdownNow()
++        super.onDestroy()
++    }
++}
+diff --git a/app/src/main/java/com/earthunlock/app/FirebaseBackupManager.kt b/app/src/main/java/com/earthunlock/app/FirebaseBackupManager.kt
+index 92334be..eafcf22 100644
+--- a/app/src/main/java/com/earthunlock/app/FirebaseBackupManager.kt
++++ b/app/src/main/java/com/earthunlock/app/FirebaseBackupManager.kt
+@@ -39,6 +39,7 @@ object FirebaseBackupManager {
+         val edit = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(ENABLED, enabled)
+         if (!enabled) edit.remove(TIMELINE_UID)
+         edit.apply()
++        if (!enabled) BackupJob.cancel(context)
+     }
+ 
+     private fun googleUid(): String? = FirebaseAuth.getInstance().currentUser?.let { user ->
+@@ -53,11 +54,14 @@ object FirebaseBackupManager {
+     fun enableTimeline(context: Context): Boolean {
+         val uid = googleUid() ?: return false
+         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+-            .putBoolean(ENABLED,true).putString(TIMELINE_UID,uid).commit()
++            .putBoolean(ENABLED,true).putString(TIMELINE_UID,uid).commit().also { saved ->
++                if (saved) BackupJob.ensureScheduled(context)
++            }
+     }
+ 
+     fun disableTimeline(context: Context) {
+         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(TIMELINE_UID).apply()
++        BackupJob.cancel(context)
+     }
+ 
+     private fun canSync(context: Context,uid: String,full: Boolean = false): Boolean =
+@@ -126,56 +130,77 @@ object FirebaseBackupManager {
+             return
+         }
+         worker.execute {
+-            val full = isTimelineEnabled(context)
+-            var mapCompleted = false
+             try {
+-                check(canSync(context,uid))
+-                val chunks = FirebaseFirestore.getInstance()
+-                    .collection("exploration_backups").document(uid).collection("chunks")
+-                onStatus(context.getString(R.string.backup_lookup))
+-                // Version 1 remains compatible with all existing map backups.
+-                val snapshot = waitFor(chunks.whereEqualTo("formatVersion",1).get(Source.SERVER))
+-                val cloudCells = snapshot.documents.flatMap { decode(checkNotNull(it.getString("payload"))) }
+-                check(canSync(context,uid))
+-                onStatus(context.getString(R.string.backup_merge,cloudCells.size))
+-                val restored = store.mergeExploredCells(cloudCells)
+-                val localCells = store.exportExploredCells()
+-                val cloudCellSet = cloudCells.toHashSet()
+-                val missingCells = localCells.filterNot { it in cloudCellSet }
+-                onStatus(context.getString(R.string.backup_delta,localCells.size,missingCells.size))
+-                for (cells in missingCells.chunked(CHUNK_CELL_COUNT)) {
+-                    check(canSync(context,uid))
+-                    val payload = encode(cells)
+-                    val digest = java.security.MessageDigest.getInstance("SHA-256")
+-                        .digest(payload.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+-                    val ref = chunks.document("delta_$digest")
+-                    waitFor(FirebaseFirestore.getInstance().runTransaction { tx ->
+-                        check(canSync(context,uid))
+-                        if (!tx.get(ref).exists()) tx.set(ref,mapOf(
+-                            "formatVersion" to 1, "payload" to payload, "updatedAt" to FieldValue.serverTimestamp()))
+-                        true
+-                    })
++                val full = isTimelineEnabled(context)
++                if (!mergeAndUpload(context, uid, store, full, onStatus) && full && canSync(context, uid, true)) {
++                    BackupJob.retry(context)
+                 }
++            } finally { busy.set(false) }
++        }
++    }
++
++    internal fun runScheduled(context: Context): Boolean {
++        val uid = googleUid() ?: return !isEnabled(context)
++        if (!canSync(context, uid, true)) return true
++        if (!busy.compareAndSet(false, true)) return false
++        return try {
++            TrackStore(context).use { mergeAndUpload(context, uid, it, true) {} }
++        } finally { busy.set(false) }
++    }
++
++    private fun mergeAndUpload(context: Context, uid: String, store: TrackStore, full: Boolean, onStatus: (String) -> Unit): Boolean {
++        var mapCompleted = false
++        try {
++            check(canSync(context,uid))
++            val chunks = FirebaseFirestore.getInstance()
++                .collection("exploration_backups").document(uid).collection("chunks")
++            onStatus(context.getString(R.string.backup_lookup))
++            // Version 1 remains compatible with all existing map backups.
++            val snapshot = waitFor(chunks.whereEqualTo("formatVersion",1).get(Source.SERVER))
++            val cloudCells = snapshot.documents.flatMap { decode(checkNotNull(it.getString("payload"))) }
++            check(canSync(context,uid))
++            onStatus(context.getString(R.string.backup_merge,cloudCells.size))
++            val restored = store.mergeExploredCells(cloudCells)
++            val localCells = store.exportExploredCells()
++            val cloudCellSet = cloudCells.toHashSet()
++            val missingCells = localCells.filterNot { it in cloudCellSet }
++            onStatus(context.getString(R.string.backup_delta,localCells.size,missingCells.size))
++            for (cells in missingCells.chunked(CHUNK_CELL_COUNT)) {
+                 check(canSync(context,uid))
++                val payload = encode(cells)
++                val digest = java.security.MessageDigest.getInstance("SHA-256")
++                    .digest(payload.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
++                val ref = chunks.document("delta_$digest")
+                 waitFor(FirebaseFirestore.getInstance().runTransaction { tx ->
+                     check(canSync(context,uid))
+-                    tx.set(chunks.document("_backup_status"),mapOf(
+-                        "kind" to "backup_status","updatedAt" to FieldValue.serverTimestamp()))
++                    if (!tx.get(ref).exists()) tx.set(ref,mapOf(
++                        "formatVersion" to 1, "payload" to payload, "updatedAt" to FieldValue.serverTimestamp()))
+                     true
+                 })
+-                mapCompleted = true
+-                if (full) {
+-                    check(canSync(context,uid,true))
+-                    syncTimeline(context,uid,chunks,store,onStatus)
+-                    onStatus(context.getString(R.string.backup_full_success))
+-                } else {
+-                    onStatus(context.getString(R.string.backup_success,localCells.size,missingCells.size,cloudCells.size,restored))
+-                }
+-            } catch (_: Exception) {
+-                lastSyncAt = 0L
+-                // Do not expose raw location payloads in logs or exception messages.
+-                onStatus(context.getString(if (mapCompleted && full) R.string.backup_full_partial else R.string.backup_sync_failed))
+-            } finally { busy.set(false) }
++            }
++            check(canSync(context,uid))
++            waitFor(FirebaseFirestore.getInstance().runTransaction { tx ->
++                check(canSync(context,uid))
++                tx.set(chunks.document("_backup_status"),mapOf(
++                    "kind" to "backup_status","updatedAt" to FieldValue.serverTimestamp()))
++                true
++            })
++            mapCompleted = true
++            if (full) {
++                check(canSync(context,uid,true))
++                syncTimeline(context,uid,chunks,store,onStatus)
++                onStatus(context.getString(R.string.backup_full_success))
++            } else {
++                onStatus(context.getString(R.string.backup_success,localCells.size,missingCells.size,cloudCells.size,restored))
++            }
++            return true
++        } catch (error: Exception) {
++            val cause = generateSequence<Throwable>(error) { it.cause }.filterIsInstance<com.google.firebase.firestore.FirebaseFirestoreException>().firstOrNull()
++            android.util.Log.w("MyEarthBackup", "stage=" + (if (mapCompleted) "timeline" else "map") + " code=" + (cause?.code?.name ?: error.javaClass.simpleName))
++            lastSyncAt = 0L
++            // Do not expose raw location payloads in logs or exception messages.
++            onStatus(context.getString(if (mapCompleted && full) R.string.backup_full_partial else R.string.backup_sync_failed))
++            return false
+         }
+     }
+ 
+@@ -213,7 +238,7 @@ object FirebaseBackupManager {
+         while (after < upper) {
+             check(canSync(context,uid,true))
+             val page = store.timelineBackupPage(after,upper)
+-            if (page.isEmpty()) break
++            check(page.isNotEmpty()) { "Incomplete local page" }
+             after = page.last().sequence
+             val missing = page.filterNot { it.sequence in covered }
+             if (missing.isEmpty()) continue
+diff --git a/app/src/main/java/com/earthunlock/app/MainActivity.kt b/app/src/main/java/com/earthunlock/app/MainActivity.kt
+index 4bccbe1..eb451f3 100644
+--- a/app/src/main/java/com/earthunlock/app/MainActivity.kt
++++ b/app/src/main/java/com/earthunlock/app/MainActivity.kt
+@@ -1536,6 +1536,7 @@ class MainActivity : Activity() {
+     }
+     override fun onResume() {
+         super.onResume()
++        if (FirebaseBackupManager.isTimelineEnabled(this)) BackupJob.ensureScheduled(this)
+         if (::map.isInitialized) map.onResume()
+         refreshLatestSavedPosition()
+         refreshFog()
+diff --git a/app/src/main/res/values-ja/strings.xml b/app/src/main/res/values-ja/strings.xml
+index 76e91be..90c0707 100644
+--- a/app/src/main/res/values-ja/strings.xml
++++ b/app/src/main/res/values-ja/strings.xml
+@@ -115,7 +115,7 @@
+     <string name="language_japanese">日本語</string>
+     <string name="permission_required_body">移動経路の周囲12mの地図を公開するには正確な位置情報が必要です。アプリ設定で許可してから再試行してください。</string>
+     <string name="location_disclosure_body">MY EARTH は、記録を明示的に開始した場合にのみ GPS の緯度・経度、精度、測定時刻を処理し、現在地を表示して通った道の周辺の地図を公開します。\n\n記録を停止するまで、画面が消えているときや他のアプリを使用中も Android のフォアグラウンドサービスで位置情報の記録を継続し、記録通知を表示します。\n\n元の GPS 座標と時系列の移動経路は端末内に保存します。地図のみのバックアップに同意した場合、公開済みの 5m 地図セル識別子を Firebase に保存します。地図と足あとに別途同意した場合に限り GPS 座標、精度、経路、時刻も復元目的で保存します。地図表示のためタイル提供元へ地図領域のリクエストを送信する場合があります。\n\n同意しない場合は位置情報の権限を要求せず、記録を開始しません。</string>
+-    <string name="privacy_body">MY EARTH プライバシーポリシー（0.10.61）\n運営者・お問い合わせ：MY EARTH · headjin486@gmail.com\n\n1. 取り扱う情報と目的\n記録を開始した場合、GPS の緯度・経度、精度、時刻を処理し、現在地の表示、訪問済み地図の公開、記録統計を提供します。Firebase Authentication は匿名 ID と任意の Google アカウントの連携・復元に利用します。\n\n2. 位置情報の記録\n記録は利用者が開始し、アプリまたは通知から停止できます。画面が消えているときや他のアプリを使用中もフォアグラウンドサービスで記録します。再起動後の自動再開は別途同意し、正確な位置情報、バックグラウンド位置情報、通知を許可し、再起動または更新前に記録中だった場合に限り、アプリを閉じているときや使用していないときにも位置情報を収集します。自動再開の無効化、記録の停止、権限の取り消しが可能です。\n\n3. 保存と保持\n元の GPS 座標、時刻、移動経路は端末内のアプリ専用 SQLite に保存され、地図と足あとのバックアップに別途同意した場合のみクラウドにも保存されます。アプリデータの消去またはアンインストールにより端末内の記録は削除されます。Android の自動バックアップは無効です。地図のみのバックアップに同意した場合、公開済みの 5m 地図セル識別子を Firebase Cloud Firestore のソウルリージョンに UID ごとに保存します。足あとのバックアップに別途同意した場合、既存端末の GPS 座標、精度、測定時刻、移動経路、確認可能な新規公開面積もバックアップと復元の目的で UID ごとに Firebase に保存されます。新規バックアップ設定には Google 連携が必要です。旧匿名バックアップは連携するまで既存 UID に紐づきます。バックアップの無効化と削除は別の操作であり、クラウドのデータは削除を要求するまで保存されます。\n\n4. 外部サービス\nFirebase Authentication：認証とアカウント連携。Cloud Firestore：任意の地図および別途同意した足あとのバックアップ。OpenStreetMap ベースの地図提供元：地図表示のため IP アドレス、リクエストした地図領域、アクセス時刻が処理される場合があります。広告や分析目的で位置情報は収集しません。\n\n5. 利用者の選択\nAndroid の設定から権限を取り消し、アプリから記録、自動再開、バックアップを停止できます。アカウントおよびクラウドデータの削除を要求できます。端末内の記録とクラウドバックアップは別々です。\n\n6. お問い合わせ\nheadjin486@gmail.com</string>
++    <string name="privacy_body">MY EARTH プライバシーポリシー（0.10.62）\n運営者・お問い合わせ：MY EARTH · headjin486@gmail.com\n\n1. 取り扱う情報と目的\n記録を開始した場合、GPS の緯度・経度、精度、時刻を処理し、現在地の表示、訪問済み地図の公開、記録統計を提供します。Firebase Authentication は匿名 ID と任意の Google アカウントの連携・復元に利用します。\n\n2. 位置情報の記録\n記録は利用者が開始し、アプリまたは通知から停止できます。画面が消えているときや他のアプリを使用中もフォアグラウンドサービスで記録します。再起動後の自動再開は別途同意し、正確な位置情報、バックグラウンド位置情報、通知を許可し、再起動または更新前に記録中だった場合に限り、アプリを閉じているときや使用していないときにも位置情報を収集します。自動再開の無効化、記録の停止、権限の取り消しが可能です。\n\n3. 保存と保持\n元の GPS 座標、時刻、移動経路は端末内のアプリ専用 SQLite に保存され、地図と足あとのバックアップに別途同意した場合のみクラウドにも保存されます。アプリデータの消去またはアンインストールにより端末内の記録は削除されます。Android の自動バックアップは無効です。地図のみのバックアップに同意した場合、公開済みの 5m 地図セル識別子を Firebase Cloud Firestore のソウルリージョンに UID ごとに保存します。足あとのバックアップに別途同意した場合、既存端末の GPS 座標、精度、測定時刻、移動経路、確認可能な新規公開面積もバックアップと復元の目的で UID ごとに Firebase に保存されます。新規バックアップ設定には Google 連携が必要です。旧匿名バックアップは連携するまで既存 UID に紐づきます。バックアップの無効化と削除は別の操作であり、クラウドのデータは削除を要求するまで保存されます。\n\n4. 外部サービス\nFirebase Authentication：認証とアカウント連携。Cloud Firestore：任意の地図および別途同意した足あとのバックアップ。OpenStreetMap ベースの地図提供元：地図表示のため IP アドレス、リクエストした地図領域、アクセス時刻が処理される場合があります。広告や分析目的で位置情報は収集しません。\n\n5. 利用者の選択\nAndroid の設定から権限を取り消し、アプリから記録、自動再開、バックアップを停止できます。アカウントおよびクラウドデータの削除を要求できます。端末内の記録とクラウドバックアップは別々です。\n\n6. お問い合わせ\nheadjin486@gmail.com 地図と足あとを選ぶと、インターネット接続時に自動でバックアップし、失敗した場合は再試行します。</string>
+     <string name="menu_profile">マイプロフィール</string>
+     <string name="menu_account">アカウントとバックアップ</string>
+     <string name="menu_location">位置情報と記録設定</string>
+@@ -225,11 +225,11 @@
+     <string name="account_restore_heading">復元</string>
+     <string name="account_restore_description">バックアップに使用した Google アカウントで復元します。</string>
+     <string name="setting_configure">自動記録の設定を変更</string>
+-    <string name="backup_full_consent">Google アカウントへの連携だけではバックアップは始まりません。地図のみ、または地図と足あと（GPS 座標、精度、測定時刻、日別経路、確認可能な新規公開面積）を選択し、アカウントの Firebase に保存できます。端末にある既存記録も含みます。復元時は端末の記録を上書きせず統合します。別のアカウントから復元した足あとはアップロードしません。範囲の変更やバックアップの停止によって既存のクラウドデータは削除されません。</string>
++    <string name="backup_full_consent">Google アカウントへの連携だけではバックアップは始まりません。地図のみ、または地図と足あと（GPS 座標、精度、測定時刻、日別経路、確認可能な新規公開面積）を選択し、アカウントの Firebase に保存できます。端末にある既存記録も含みます。復元時は端末の記録を上書きせず統合します。別のアカウントから復元した足あとはアップロードしません。範囲の変更やバックアップの停止によって既存のクラウドデータは削除されません。 地図と足あとを選ぶと、インターネット接続時に自動でバックアップし、失敗した場合は再試行します。</string>
+     <string name="backup_map_only">地図のみ</string>
+     <string name="backup_map_and_timeline">地図＋足あと</string>
+     <string name="backup_change_scope">バックアップ範囲の変更</string>
+-    <string name="backup_scope_full">対象：公開済み地図と足あと（日別距離、経路、時刻、確認可能な新規公開面積）</string>
++    <string name="backup_scope_full">対象：公開済み地図と足あと（日別距離、経路、時刻、確認可能な新規公開面積） 地図と足あとを選ぶと、インターネット接続時に自動でバックアップし、失敗した場合は再試行します。</string>
+     <string name="backup_full_success">バックアップ完了：地図と足あとを同期しました。</string>
+     <string name="backup_full_partial">地図のバックアップは完了しましたが、足あとは完了していません。接続後に再試行してください。</string>
+     <string name="backup_sync_failed">バックアップを完了できませんでした。通信とアカウントを確認して再試行してください。</string>
+diff --git a/app/src/main/res/values-ko/strings.xml b/app/src/main/res/values-ko/strings.xml
+index a5fa022..01fa8d5 100644
+--- a/app/src/main/res/values-ko/strings.xml
++++ b/app/src/main/res/values-ko/strings.xml
+@@ -43,7 +43,7 @@
+     <string name="save">저장</string>
+     <string name="nickname_invalid">2~12자 문자·숫자·밑줄만 사용할 수 있습니다.</string>
+     <string name="privacy_title">MY EARTH 개인정보 처리 안내</string>
+-    <string name="privacy_body">MY EARTH 개인정보 처리방침 (0.10.61)\n운영자 및 문의: MY EARTH · headjin486@gmail.com\n\n1. 처리하는 정보와 목적\n사용자가 시작한 발자취 기록을 위해 GPS 위도·경도, 정확도, 시각을 처리하여 현재 위치, 지도 해금, 이동 통계를 제공합니다. Firebase 인증은 익명 UID 및 선택한 Google 계정 연결·복구에 이용합니다.\n\n2. 위치 기록\n기록은 사용자가 직접 시작하고 앱 또는 알림에서 종료할 수 있습니다. 화면이 꺼지거나 다른 앱을 사용하는 동안에도 포그라운드 서비스가 위치를 처리합니다. 재부팅·업데이트 후 자동 재개는 별도로 동의하고 정확한 위치·항상 허용·알림 권한을 허용한 경우에만 사용하며, 재부팅 또는 업데이트 전 기록이 진행 중이었을 때 앱이 닫혀 있거나 사용 중이 아닐 때에도 위치를 수집합니다. 자동 재개를 끄거나 기록을 종료하거나 권한을 철회할 수 있습니다.\n\n3. 저장 및 보유\n원본 GPS 좌표, 시각 및 이동 경로는 기기 내부 앱 전용 SQLite에 저장되며 지도와 발자취 백업에 별도로 동의한 경우에만 클라우드에도 저장합니다. 앱 데이터 삭제 또는 제거 시 로컬 기록은 삭제됩니다. Android 자동 백업은 꺼져 있습니다. 지도만 백업하기로 동의한 경우 해금된 5m 지도 셀 식별자를 Firebase Cloud Firestore 서울 리전에 UID별로 보관합니다. 발자취 백업에 별도로 동의하면 기존 기기의 GPS 좌표, 정확도, 측정 시각, 경로와 확인 가능한 신규 공개 면적도 UID별 Firebase에 백업·복원 목적으로 보관합니다. 새 백업 설정에는 Google 연결이 필요하며 이전 익명 계정 백업은 연결하기 전까지 기존 UID에 귀속됩니다. 백업 끄기와 서버 백업 삭제는 별개이며, 서버 백업은 이용자가 삭제할 때까지 보유합니다.\n\n4. 외부 서비스\nFirebase Authentication: 인증 및 Google 계정 연결. Firebase Cloud Firestore: 선택적 지도 및 별도 동의한 발자취 백업. OpenStreetMap 기반 지도 공급자: 지도 타일 요청 과정에서 IP, 요청 영역, 접속 시각 처리 가능. 광고·분석 목적으로 위치를 수집하지 않습니다.\n\n5. 이용자의 선택\nAndroid 설정에서 위치 및 알림 권한을 철회할 수 있고, 앱에서 기록·자동 재개·클라우드 백업을 끄거나 계정 및 클라우드 데이터 삭제를 요청할 수 있습니다. 서버 백업 삭제와 기기 내부 기록 삭제는 별개입니다.\n\n6. 문의\nheadjin486@gmail.com</string>
++    <string name="privacy_body">MY EARTH 개인정보 처리방침 (0.10.62)\n운영자 및 문의: MY EARTH · headjin486@gmail.com\n\n1. 처리하는 정보와 목적\n사용자가 시작한 발자취 기록을 위해 GPS 위도·경도, 정확도, 시각을 처리하여 현재 위치, 지도 해금, 이동 통계를 제공합니다. Firebase 인증은 익명 UID 및 선택한 Google 계정 연결·복구에 이용합니다.\n\n2. 위치 기록\n기록은 사용자가 직접 시작하고 앱 또는 알림에서 종료할 수 있습니다. 화면이 꺼지거나 다른 앱을 사용하는 동안에도 포그라운드 서비스가 위치를 처리합니다. 재부팅·업데이트 후 자동 재개는 별도로 동의하고 정확한 위치·항상 허용·알림 권한을 허용한 경우에만 사용하며, 재부팅 또는 업데이트 전 기록이 진행 중이었을 때 앱이 닫혀 있거나 사용 중이 아닐 때에도 위치를 수집합니다. 자동 재개를 끄거나 기록을 종료하거나 권한을 철회할 수 있습니다.\n\n3. 저장 및 보유\n원본 GPS 좌표, 시각 및 이동 경로는 기기 내부 앱 전용 SQLite에 저장되며 지도와 발자취 백업에 별도로 동의한 경우에만 클라우드에도 저장합니다. 앱 데이터 삭제 또는 제거 시 로컬 기록은 삭제됩니다. Android 자동 백업은 꺼져 있습니다. 지도만 백업하기로 동의한 경우 해금된 5m 지도 셀 식별자를 Firebase Cloud Firestore 서울 리전에 UID별로 보관합니다. 발자취 백업에 별도로 동의하면 기존 기기의 GPS 좌표, 정확도, 측정 시각, 경로와 확인 가능한 신규 공개 면적도 UID별 Firebase에 백업·복원 목적으로 보관합니다. 새 백업 설정에는 Google 연결이 필요하며 이전 익명 계정 백업은 연결하기 전까지 기존 UID에 귀속됩니다. 백업 끄기와 서버 백업 삭제는 별개이며, 서버 백업은 이용자가 삭제할 때까지 보유합니다.\n\n4. 외부 서비스\nFirebase Authentication: 인증 및 Google 계정 연결. Firebase Cloud Firestore: 선택적 지도 및 별도 동의한 발자취 백업. OpenStreetMap 기반 지도 공급자: 지도 타일 요청 과정에서 IP, 요청 영역, 접속 시각 처리 가능. 광고·분석 목적으로 위치를 수집하지 않습니다.\n\n5. 이용자의 선택\nAndroid 설정에서 위치 및 알림 권한을 철회할 수 있고, 앱에서 기록·자동 재개·클라우드 백업을 끄거나 계정 및 클라우드 데이터 삭제를 요청할 수 있습니다. 서버 백업 삭제와 기기 내부 기록 삭제는 별개입니다.\n\n6. 문의\nheadjin486@gmail.com 지도와 발자취를 선택하면 인터넷 연결 시 자동으로 백업하며, 실패하면 다시 시도합니다.</string>
+     <string name="brand_tagline">내가 걸어온 길, 나만의 지도가 되다.</string>\n    <string name="dashboard_menu">앱 메뉴</string>
+     <string name="dashboard_footsteps">👣 나의 발자취</string>
+     <string name="dashboard_earth_percent">지구 전체 지도 대비 %1$s</string>
+@@ -224,11 +224,11 @@
+     <string name="account_restore_heading">복원</string>
+     <string name="account_restore_description">백업에 사용한 Google 계정으로 복원하세요.</string>
+     <string name="setting_configure">자동 기록 설정 변경</string>
+-    <string name="backup_full_consent">Google 연결만으로 백업이 시작되지 않습니다. 지도만 또는 지도와 발자취(GPS 좌표, 정확도, 측정 시각, 날짜별 경로와 확인 가능한 신규 공개 면적)를 선택하여 계정의 Firebase에 저장할 수 있습니다. 현재 기기의 기존 기록도 포함됩니다. 복원 시 기기 기록을 덮어쓰지 않고 병합합니다. 다른 계정에서 복원한 발자취는 업로드하지 않습니다. 백업 범위를 변경하거나 꺼도 이미 저장한 클라우드 데이터는 삭제되지 않습니다.</string>
++    <string name="backup_full_consent">Google 연결만으로 백업이 시작되지 않습니다. 지도만 또는 지도와 발자취(GPS 좌표, 정확도, 측정 시각, 날짜별 경로와 확인 가능한 신규 공개 면적)를 선택하여 계정의 Firebase에 저장할 수 있습니다. 현재 기기의 기존 기록도 포함됩니다. 복원 시 기기 기록을 덮어쓰지 않고 병합합니다. 다른 계정에서 복원한 발자취는 업로드하지 않습니다. 백업 범위를 변경하거나 꺼도 이미 저장한 클라우드 데이터는 삭제되지 않습니다. 지도와 발자취를 선택하면 인터넷 연결 시 자동으로 백업하며, 실패하면 다시 시도합니다.</string>
+     <string name="backup_map_only">지도만 백업</string>
+     <string name="backup_map_and_timeline">지도 + 발자취</string>
+     <string name="backup_change_scope">백업 범위 변경</string>
+-    <string name="backup_scope_full">백업 대상: 공개 지도 및 발자취 · 일별 이동 거리, 경로, 시각, 확인 가능한 신규 공개 면적</string>
++    <string name="backup_scope_full">백업 대상: 공개 지도 및 발자취 · 일별 이동 거리, 경로, 시각, 확인 가능한 신규 공개 면적 지도와 발자취를 선택하면 인터넷 연결 시 자동으로 백업하며, 실패하면 다시 시도합니다.</string>
+     <string name="backup_full_success">백업 완료: 지도와 발자취가 동기화되었습니다.</string>
+     <string name="backup_full_partial">지도 백업은 완료했지만 발자취 백업은 완료하지 못했습니다. 연결 후 다시 시도해 주세요.</string>
+     <string name="backup_sync_failed">백업을 완료하지 못했습니다. 네트워크와 계정을 확인한 후 다시 시도해 주세요.</string>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index ee5c100..6287a1b 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -43,7 +43,7 @@
+     <string name="save">Save</string>
+     <string name="nickname_invalid">Use 2–12 letters, numbers, or underscores.</string>
+     <string name="privacy_title">MY EARTH Privacy Notice</string>
+-    <string name="privacy_body">MY EARTH Privacy Policy (0.10.61)\nOperator and inquiries: MY EARTH · headjin486@gmail.com\n\n1. Data and purpose\nWhen you start recording, GPS latitude, longitude, accuracy and time are processed to show your position, reveal visited map areas and calculate recording statistics. Firebase Authentication supports anonymous IDs and optional Google account linking and recovery.\n\n2. Location recording\nYou start recording yourself and can stop in the app or notification. The foreground service records while the screen is off or another app is open. Optional reboot or app-update auto-resume collects location even when the app is closed or not in use, only if you separately consent, allow precise and background location and notifications, and recording was active before reboot or update. Disable auto-resume, stop recording or revoke permissions at any time.\n\n3. Storage and retention\nGPS coordinates, timestamps and routes stay in app-private SQLite unless you explicitly choose map and footsteps backup. Clearing app data or uninstalling deletes local records. Android automatic backup is disabled. With map-only consent, unlocked 5 m map cell IDs are stored in Firebase Cloud Firestore\'s Seoul region by UID, when you separately opt in to backup. If you separately choose footsteps backup, GPS coordinates, accuracy, measurement timestamps, route segments and known daily reveal contributions are also stored under your Firebase UID for backup and restoration. Existing device records are included. New backup setup requires Google linking; older anonymous backups remain tied to their existing UID until linked. Disabling backup does not delete existing cloud data; it is retained until you request deletion.\n\n4. External services\nFirebase Authentication: authentication and account linking. Cloud Firestore: optional map and separately consented footsteps backup. OpenStreetMap-based tile provider: IP address, requested tile areas and access times may be processed for map display. Location is not collected for advertising or analytics.\n\n5. Your choices\nRevoke permissions in Android settings; stop recording or disable auto-resume and backup in the app. You may request deletion of your account and cloud data. Local history and cloud backups are separate.\n\n6. Contact\nheadjin486@gmail.com</string>
++    <string name="privacy_body">MY EARTH Privacy Policy (0.10.62)\nOperator and inquiries: MY EARTH · headjin486@gmail.com\n\n1. Data and purpose\nWhen you start recording, GPS latitude, longitude, accuracy and time are processed to show your position, reveal visited map areas and calculate recording statistics. Firebase Authentication supports anonymous IDs and optional Google account linking and recovery.\n\n2. Location recording\nYou start recording yourself and can stop in the app or notification. The foreground service records while the screen is off or another app is open. Optional reboot or app-update auto-resume collects location even when the app is closed or not in use, only if you separately consent, allow precise and background location and notifications, and recording was active before reboot or update. Disable auto-resume, stop recording or revoke permissions at any time.\n\n3. Storage and retention\nGPS coordinates, timestamps and routes stay in app-private SQLite unless you explicitly choose map and footsteps backup. Clearing app data or uninstalling deletes local records. Android automatic backup is disabled. With map-only consent, unlocked 5 m map cell IDs are stored in Firebase Cloud Firestore\'s Seoul region by UID, when you separately opt in to backup. If you separately choose footsteps backup, GPS coordinates, accuracy, measurement timestamps, route segments and known daily reveal contributions are also stored under your Firebase UID for backup and restoration. Existing device records are included. New backup setup requires Google linking; older anonymous backups remain tied to their existing UID until linked. Disabling backup does not delete existing cloud data; it is retained until you request deletion.\n\n4. External services\nFirebase Authentication: authentication and account linking. Cloud Firestore: optional map and separately consented footsteps backup. OpenStreetMap-based tile provider: IP address, requested tile areas and access times may be processed for map display. Location is not collected for advertising or analytics.\n\n5. Your choices\nRevoke permissions in Android settings; stop recording or disable auto-resume and backup in the app. You may request deletion of your account and cloud data. Local history and cloud backups are separate.\n\n6. Contact\nheadjin486@gmail.com With map and footsteps enabled, backup runs automatically when connected and retries after failures.</string>
+     <string name="brand_tagline">YOUR FOOTSTEPS. YOUR WORLD.</string>\n    <string name="dashboard_menu">App menu</string>
+     <string name="dashboard_footsteps">👣 My footsteps</string>
+     <string name="dashboard_earth_percent">Earth map share: %1$s</string>
+@@ -224,11 +224,11 @@
+     <string name="account_restore_heading">Restore</string>
+     <string name="account_restore_description">Use the Google account that holds your backup.</string>
+     <string name="setting_configure">Configure auto-resume</string>
+-    <string name="backup_full_consent">Google sign-in alone does not enable backup. Choose map only, or include footsteps (GPS coordinates, accuracy, timestamps, daily routes and known reveal area) in your account’s Firebase backup. Existing records on this device will be included. Restoring merges records without replacing local history. Records restored from another account are not uploaded. Changing the scope or stopping backup does not delete data already stored in the cloud.</string>
++    <string name="backup_full_consent">Google sign-in alone does not enable backup. Choose map only, or include footsteps (GPS coordinates, accuracy, timestamps, daily routes and known reveal area) in your account’s Firebase backup. Existing records on this device will be included. Restoring merges records without replacing local history. Records restored from another account are not uploaded. Changing the scope or stopping backup does not delete data already stored in the cloud. With map and footsteps enabled, backup runs automatically when connected and retries after failures.</string>
+     <string name="backup_map_only">Map only</string>
+     <string name="backup_map_and_timeline">Map + footsteps</string>
+     <string name="backup_change_scope">Change backup scope</string>
+-    <string name="backup_scope_full">Includes revealed map cells and footsteps: daily distance, routes, timestamps and known new area.</string>
++    <string name="backup_scope_full">Includes revealed map cells and footsteps: daily distance, routes, timestamps and known new area. With map and footsteps enabled, backup runs automatically when connected and retries after failures.</string>
+     <string name="backup_full_success">Backup complete: map and footsteps synchronized.</string>
+     <string name="backup_full_partial">Map backup completed, but footsteps backup could not finish. Retry when connected.</string>
+     <string name="backup_sync_failed">Backup could not finish. Check your connection and account, then try again.</string>
+diff --git a/scripts/verify-play-release-policy.py b/scripts/verify-play-release-policy.py
+index 392067b..71ec8bd 100644
+--- a/scripts/verify-play-release-policy.py
++++ b/scripts/verify-play-release-policy.py
+@@ -57,8 +57,8 @@ assert restore.index("FirebaseBackupManager.setEnabled(this, false)") < restore.
+ 
+ 
+ assert 'collection("exploration_backups").document(user.uid).collection("chunks")' in manager
+-assert 'versionCode = 114' in gradle
+-assert 'versionName = "0.10.61"' in gradle
++assert 'versionCode = 115' in gradle
++assert 'versionName = "0.10.62"' in gradle
+ assert 'isMinifyEnabled = true' in gradle
+ assert 'isShrinkResources = true' in gradle
+ assert 'proguard-android-optimize.txt' in gradle
+diff --git a/scripts/verify-v1061-continuity.py b/scripts/verify-v1061-continuity.py
+index ec2bd10..80eae09 100644
+--- a/scripts/verify-v1061-continuity.py
++++ b/scripts/verify-v1061-continuity.py
+@@ -6,7 +6,7 @@ p=(src/"TrackingPowerPolicy.kt").read_text()
+ f=(src/"PreciseMovementFilter.kt").read_text()
+ db=(src/"TrackStore.kt").read_text()
+ gradle=Path("app/build.gradle.kts").read_text()
+-assert "versionCode = 114" in gradle and 'versionName = "0.10.61"' in gradle
++assert "versionCode = 115" in gradle and 'versionName = "0.10.62"' in gradle
+ assert '540_000L' not in p and '480_000L' in p
+ assert 'fast -> 3_000L; precise -> 7_000L; else -> 15_000L' in s
+ assert 'power.canHold(now())' in s and 'power.beginHold()' in s and 'power.moving(now())' in s
