@@ -1,0 +1,1050 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index a4088c7..fe7c48a 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -24,8 +24,8 @@ android {
+         applicationId = "com.earthunlock.app"
+         minSdk = 26
+         targetSdk = 36
+-        versionCode = 112
+-        versionName = "0.10.59"
++        versionCode = 113
++        versionName = "0.10.60"
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+     testBuildType = "release"
+diff --git a/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt b/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt
+index 39022f1..fad0e3b 100644
+--- a/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt
++++ b/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt
+@@ -10,6 +10,14 @@ import android.content.Intent
+ import android.content.pm.ServiceInfo
+ import android.os.Build
+ import android.os.IBinder
++import android.os.Handler
++import android.os.SystemClock
++import android.hardware.Sensor
++import android.hardware.SensorManager
++import android.hardware.TriggerEvent
++import android.hardware.TriggerEventListener
++import androidx.core.app.NotificationCompat
++import com.google.android.gms.tasks.CancellationTokenSource
+ import com.google.android.gms.location.*
+ import java.util.concurrent.Executors
+ import java.util.concurrent.RejectedExecutionException
+@@ -26,9 +34,11 @@ class LocationTrackingService : Service() {
+         const val ACTION_RESTORE = "com.earthunlock.app.RESTORE_TRACKING"
+         @Volatile var isRunning: Boolean = false
+             private set
++        @Volatile var isInStandby: Boolean = false
++            private set
+     }
+     private lateinit var fused: FusedLocationProviderClient
+-    private lateinit var callback: LocationCallback
++    private var callback: LocationCallback? = null
+     private lateinit var store: TrackStore
+     // SQLite writes and reveal-cell generation are serialized away from the main thread.
+     private val persistenceExecutor = Executors.newSingleThreadExecutor { runnable ->
+@@ -42,12 +52,25 @@ class LocationTrackingService : Service() {
+     private var serviceStartElapsedNanos = 0L
+     // Prevent late fused-location callbacks from enqueueing writes after DB close is queued.
+     private val stopping = AtomicBoolean(false)
+-    // Keep the existing 3-second moving / 7-second still high-accuracy policy.
+-    // Restore fast mode on the first detected movement.
+-    private var fastTracking = false
+-    private var stationarySamples = 0
+-    private var lastMotionSample: android.location.Location? = null
++    private val power = RecordingPowerState()
++    private val movementFilter = PreciseMovementFilter()
++    private val handler = Handler(android.os.Looper.getMainLooper())
+     private var requestGeneration = 0
++    private var precisionRenewAt = Long.MAX_VALUE
++    private var currentFix: CancellationTokenSource? = null
++    private var sensors: SensorManager? = null
++    private var significantMotion: Sensor? = null
++    private var lowPowerBaseline: android.location.Location? = null
++    private var lastDeliveredNanos = 0L
++    private val motionListener = object : TriggerEventListener() {
++        override fun onTrigger(event: TriggerEvent?) {
++            handler.post {
++                if (isRunning && !stopping.get() && power.standby) beginPrecision(probe = false)
++            }
++        }
++    }
++    private val powerCheck = Runnable { checkPowerDeadline() }
++    private fun now() = SystemClock.elapsedRealtime()
+ 
+     override fun attachBaseContext(newBase: Context) {
+         super.attachBaseContext(AppLocale.wrap(newBase))
+@@ -57,6 +80,8 @@ class LocationTrackingService : Service() {
+         super.onCreate()
+         store = TrackStore(this)
+         fused = LocationServices.getFusedLocationProviderClient(this)
++        sensors = getSystemService(SensorManager::class.java)
++        significantMotion = sensors?.getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION)
+         createChannel()
+     }
+ 
+@@ -89,60 +114,74 @@ class LocationTrackingService : Service() {
+             return false
+         }
+ 
+-        callback = object : LocationCallback() {
+-            override fun onLocationResult(result: LocationResult) {
+-                if (stopping.get()) return
+-                result.locations.forEach { loc ->
+-                    if (stopping.get() || loc.elapsedRealtimeNanos < serviceStartElapsedNanos) return@forEach
+-                    // Ignore weak fixes; a 10 m reveal is not credible when GPS error is large.
+-                    if (!loc.hasAccuracy() || !TrackMath.isValidFix(
+-                            loc.latitude, loc.longitude, loc.accuracy, loc.time
+-                        )) return@forEach
+-                    updateAdaptiveTrackingMode(loc)
+-                    // Keep ordering deterministic: the previous accepted fix is read and
+-                    // updated only on this executor, never on the main location callback.
++        beginPrecision(probe = false)
++        return true
++    }
++
++    private fun receiveFix(loc: android.location.Location, generation: Int) {
++        if (stopping.get() || generation != requestGeneration ||
++            loc.elapsedRealtimeNanos < serviceStartElapsedNanos ||
++            loc.elapsedRealtimeNanos <= lastDeliveredNanos) return
++        lastDeliveredNanos = loc.elapsedRealtimeNanos
++        if (power.standby) {
++            // Balanced fixes and significant motion are wake signals only; no
++            // approximate location ever reaches permanent GPS history or fog.
++            if (loc.hasAccuracy() && loc.accuracy <= 100f &&
++                loc.latitude in -90.0..90.0 && loc.longitude in -180.0..180.0) {
++                val old = lowPowerBaseline
++                if (old == null) lowPowerBaseline = android.location.Location(loc)
++                else if (old.distanceTo(loc) > maxOf(25f, old.accuracy + loc.accuracy)) beginPrecision(probe = false)
++            }
++            checkPowerDeadline()
++            return
++        }
++        if (loc.hasAccuracy() && TrackMath.isValidFix(loc.latitude,loc.longitude,loc.accuracy,loc.time)) {
++            val sample = PreciseMovementFilter.Sample(
++                TrackPoint(loc.latitude,loc.longitude,loc.accuracy,loc.time),
++                if (loc.hasSpeed()) loc.speed else null,
++                if (loc.hasSpeedAccuracy()) loc.speedAccuracyMetersPerSecond else null,
++                if (loc.hasBearing()) loc.bearing else null
++            )
++            val result = movementFilter.accept(sample)
++            if (result.moving) { power.moving(now()); schedulePowerCheck() }
++            if (result.points.isNotEmpty()) persist(result)
++        }
++        // Even poor or missing precise fixes cannot keep GPS running indefinitely.
++        checkPowerDeadline()
++    }
++
++    private fun persist(result: PreciseMovementFilter.Result) {
++        try {
++            persistenceExecutor.execute {
++                if (!loadBaselineIfNeeded()) return@execute
++                for ((index,sample) in result.points.withIndex()) {
++                    val point = sample.point
++                    val previous = lastSaved
++                    if (previous != null && !TrackMath.isNewerFix(previous.time,point.time)) continue
++                    val loc = android.location.Location("earth-unlock-db").apply {
++                        latitude = point.lat; longitude = point.lon; accuracy = point.accuracy; time = point.time
++                    }
++                    val split = newSegment || (index == 0 && result.startsSegment) ||
++                        (previous != null && point.time-previous.time > 120_000)
++                    if (!split && previous != null && previous.distanceTo(loc) < 3f) continue
+                     try {
+-                        persistenceExecutor.execute {
+-                            // This fix was accepted before shutdown; drain it before closing SQLite.
+-                            if (!loadBaselineIfNeeded()) return@execute
+-                            val previous = lastSaved
+-                            // Ignore delayed/out-of-order fixes so they cannot move the
+-                            // duplicate-filter baseline backwards in time.
+-                            if (previous != null && !TrackMath.isNewerFix(previous.time, loc.time)) return@execute
+-                            if (!newSegment && previous != null && previous.distanceTo(loc) < 3f) return@execute
+-                            val point = TrackPoint(loc.latitude, loc.longitude, loc.accuracy, loc.time)
+-                            try {
+-                                // GPS history and fog cells commit together or not at all.
+-                                val connectToPrevious = !newSegment
+-                                if (connectToPrevious) store.recordAndReveal(point, 12.0)
+-                                else store.recordAndRevealNewSegment(point, 12.0)
+-                                newSegment = false
+-                                // Update the GPS baseline immediately after SQLite commits.
+-                                lastSaved = loc
+-                                val movementBearing = when {
+-                                    loc.hasBearing() && loc.hasSpeed() && loc.speed >= 0.8f ->
+-                                        loc.bearing
+-                                    connectToPrevious && previous != null && previous.distanceTo(loc) >= 3f ->
+-                                        previous.bearingTo(loc)
+-                                    else -> Float.NaN
+-                                }
+-                                sendBroadcast(Intent(ACTION_TRACK_UPDATED).setPackage(packageName).apply {
+-                                    putExtra(EXTRA_LAT, loc.latitude)
+-                                    putExtra(EXTRA_LON, loc.longitude)
+-                                    putExtra(EXTRA_BEARING, movementBearing)
+-                                })
+-                            } catch (_: Exception) {
+-                                // A single persistence failure must not crash the location service.
+-                            }
++                        if (split) store.recordAndRevealNewSegment(point, 12.0)
++                        else store.recordAndReveal(point, 12.0)
++                        newSegment = false
++                        lastSaved = loc
++                        val bearing = when {
++                            sample.bearing?.isFinite() == true && (sample.speed ?: 0f) >= 0.8f -> sample.bearing ?: Float.NaN
++                            !split && previous != null && previous.distanceTo(loc) >= 3f -> previous.bearingTo(loc)
++                            else -> Float.NaN
+                         }
+-                    } catch (_: RejectedExecutionException) {
+-                        // The service is shutting down; ignore late callbacks.
+-                    }
++                        sendBroadcast(Intent(ACTION_TRACK_UPDATED).setPackage(packageName).apply {
++                            putExtra(EXTRA_LAT,loc.latitude); putExtra(EXTRA_LON,loc.longitude)
++                            putExtra(EXTRA_BEARING,bearing)
++                        })
++                    } catch (_: Exception) { newSegment = true }
+                 }
+             }
+-        }
+-        requestLocationMode(fast = true)
+-        return true
++        } catch (_: RejectedExecutionException) { }
+     }
+ 
+     // Only called on the serialized persistence worker.
+@@ -165,73 +204,119 @@ class LocationTrackingService : Service() {
+         }
+     }
+ 
+-    private fun updateAdaptiveTrackingMode(location: android.location.Location) {
+-        val previous = lastMotionSample
+-        val displacement = previous?.distanceTo(location) ?: 0f
+-        val elapsedSeconds = previous?.let {
+-            ((location.time - it.time).coerceAtLeast(1L) / 1000f)
+-        } ?: 1f
+-        val speed = if (location.hasSpeed()) location.speed
+-            else displacement / elapsedSeconds
+-        val moving = TrackingPowerPolicy.isMoving(speed, displacement)
++    private fun schedulePowerCheck() {
++        handler.removeCallbacks(powerCheck)
++        if (!stopping.get() && isRunning)
++            handler.postDelayed(powerCheck,(minOf(power.deadline,precisionRenewAt)-now()).coerceAtLeast(1L))
++    }
+ 
+-        if (moving) {
+-            stationarySamples = 0
+-            if (!fastTracking) requestLocationMode(fast = true)
+-        } else {
+-            stationarySamples += 1
+-            if (fastTracking &&
+-                stationarySamples >= TrackingPowerPolicy.STILL_SAMPLES_BEFORE_SLOW_MODE
+-            ) {
+-                requestLocationMode(fast = false)
+-            }
++    private fun checkPowerDeadline() {
++        if (stopping.get() || !isRunning) return
++        if (power.due(now())) {
++            if (power.standby) beginPrecision(probe = true) else enterStandby()
++        } else if (!power.standby && now() >= precisionRenewAt) {
++            requestLocationMode(fast = true)
++            schedulePowerCheck()
+         }
+-        lastMotionSample = android.location.Location(location)
++    }
++
++    private fun updateMode(standby: Boolean) {
++        if (isInStandby == standby) return
++        isInStandby = standby
++        android.util.Log.i("MyEarthTracking", if (standby) "mode=standby" else "mode=precise")
++        getSystemService(NotificationManager::class.java).notify(41,buildNotification())
++        sendBroadcast(Intent(ACTION_TRACK_UPDATED).setPackage(packageName).putExtra("modeChanged",true))
++    }
++
++    private fun beginPrecision(probe: Boolean) {
++        if (stopping.get() || !isRunning) return
++        significantMotion?.let { sensors?.cancelTriggerSensor(motionListener,it) }
++        power.start(now(),probe)
++        updateMode(false)
++        requestLocationMode(fast = true)
++        schedulePowerCheck()
++    }
++
++    private fun enterStandby() {
++        if (stopping.get() || !isRunning) return
++        movementFilter.pause()
++        val armed = significantMotion?.let { sensors?.requestTriggerSensor(motionListener,it) } == true
++        power.rest(now(),armed)
++        lowPowerBaseline = null
++        updateMode(true)
++        requestLocationMode(fast = false)
++        // The sensor is optional hardware; balanced location and a bounded
++        // periodic precise probe remain the fallback. No new permission or lock.
++        schedulePowerCheck()
+     }
+ 
+     private fun requestLocationMode(fast: Boolean) {
+-        if (stopping.get() || !::fused.isInitialized || !::callback.isInitialized) return
+-        if (fastTracking == fast) return
+-        fastTracking = fast
++        if (stopping.get()) return
+         val generation = ++requestGeneration
+-        val interval = if (fast) 3_000L else 7_000L
+-        val minInterval = if (fast) 1_500L else 6_000L
+-        // Both modes must receive timed samples: a 5 m distance filter in slow mode
+-        // can suppress slow-walking fixes and prevent the service from detecting motion.
+-        // The 7-second interval already reduces stationary GPS polling.
+-        val minDistance = 0f
+-        val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, interval)
+-            .setMinUpdateIntervalMillis(minInterval)
+-            .setMinUpdateDistanceMeters(minDistance)
++        precisionRenewAt = if (fast) now()+80_000L else Long.MAX_VALUE
++        currentFix?.cancel(); currentFix = null
++        try { callback?.let { fused.removeLocationUpdates(it) } } catch (_: SecurityException) { failTracking(); return }
++        val next = object : LocationCallback() {
++            override fun onLocationResult(result: LocationResult) {
++                result.locations.forEach { receiveFix(it,generation) }
++            }
++        }
++        callback = next
++        val priority = if (fast) Priority.PRIORITY_HIGH_ACCURACY else Priority.PRIORITY_BALANCED_POWER_ACCURACY
++        val request = LocationRequest.Builder(priority,if (fast) 3_000L else 30_000L)
++            .setMinUpdateIntervalMillis(if (fast) 1_500L else 20_000L)
++            .setMinUpdateDistanceMeters(0f)
++            .setMaxUpdateDelayMillis(0L)
+             .setMaxUpdateAgeMillis(0L)
++            .apply { if (fast) setDurationMillis(90_000L) }
+             .build()
+         try {
+-            fused.removeLocationUpdates(callback).addOnCompleteListener {
+-                // Ignore stale mode changes if another movement transition happened
+-                // while Play services was removing the previous request.
+-                if (stopping.get() || generation != requestGeneration) return@addOnCompleteListener
+-                try {
+-                    fused.requestLocationUpdates(request, callback, mainLooper)
+-                        .addOnFailureListener {
+-                            // Never silently continue if the provider rejects a mode change.
+-                            stopping.set(true)
+-                            RecordingResume.remindIfNeeded(this)
+-                            stopSelf()
+-                        }
+-                } catch (_: SecurityException) {
+-                    stopping.set(true)
+-                    stopSelf()
++            // Unlike the previous code, the first subscription need not wait
++            // for removing a callback that has never been registered.
++            fused.requestLocationUpdates(request,next,mainLooper)
++                .addOnSuccessListener {
++                    if (stopping.get() || generation != requestGeneration) {
++                        fused.removeLocationUpdates(next)
++                    } else if (fast) {
++                        val token = CancellationTokenSource()
++                        currentFix = token
++                        val fresh = CurrentLocationRequest.Builder()
++                            .setPriority(Priority.PRIORITY_HIGH_ACCURACY)
++                            .setDurationMillis(12_000L).setMaxUpdateAgeMillis(0L).build()
++                        try {
++                            fused.getCurrentLocation(fresh, token.token).addOnSuccessListener { loc ->
++                                if (loc != null) receiveFix(loc,generation)
++                            }
++                        } catch (_: SecurityException) { failTracking() }
++                    }
+                 }
+-            }
+-        } catch (_: SecurityException) {
+-            stopping.set(true)
+-            stopSelf()
+-        }
++                .addOnFailureListener {
++                    if (!stopping.get() && generation == requestGeneration) failTracking()
++                }
++        } catch (_: SecurityException) { failTracking() }
++    }
++
++    private fun failTracking() {
++        stopping.set(true)
++        RecordingResume.remindIfNeeded(this)
++        stopSelf()
++    }
++
++    private fun cancelLocationWork() {
++        handler.removeCallbacks(powerCheck)
++        requestGeneration++
++        currentFix?.cancel(); currentFix = null
++        significantMotion?.let { sensors?.cancelTriggerSensor(motionListener,it) }
++        callback?.let { if (::fused.isInitialized) fused.removeLocationUpdates(it) }
++        callback = null
++        isInStandby = false
+     }
+ 
+     private fun createChannel() {
+         if (Build.VERSION.SDK_INT >= 26) {
+-            val channel = NotificationChannel("tracking", getString(R.string.tracking_channel_name), NotificationManager.IMPORTANCE_LOW)
++            val channel = NotificationChannel("tracking", getString(R.string.tracking_channel_name), NotificationManager.IMPORTANCE_LOW).apply {
++                setSound(null,null); enableVibration(false); setShowBadge(false)
++            }
+             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+         }
+     }
+@@ -241,17 +326,18 @@ class LocationTrackingService : Service() {
+             this, 0, Intent(this, MainActivity::class.java),
+             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+         )
+-        val builder = if (Build.VERSION.SDK_INT >= 26)
+-            Notification.Builder(this, "tracking") else Notification.Builder(this)
++        val builder = NotificationCompat.Builder(this, "tracking")
+         val stop = PendingIntent.getService(
+             this, 1, Intent(this, LocationTrackingService::class.java).setAction(ACTION_STOP),
+             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+         )
+-        return builder.setContentTitle(getString(R.string.tracking_notification_title))
+-            .setContentText(getString(R.string.tracking_notification_text))
++        return builder.setContentTitle(getString(if (isInStandby) R.string.tracking_standby_title else R.string.tracking_notification_title))
++            .setContentText(getString(if (isInStandby) R.string.tracking_standby_text else R.string.tracking_notification_text))
++            .setSilent(true).setOnlyAlertOnce(true).setShowWhen(false)
++            .setPriority(NotificationCompat.PRIORITY_LOW)
+             .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+             .setContentIntent(open)
+-            .addAction(Notification.Action.Builder(null, getString(R.string.tracking_notification_stop), stop).build())
++            .addAction(0, getString(R.string.tracking_notification_stop), stop)
+             .setOngoing(true)
+             .build()
+     }
+@@ -264,7 +350,7 @@ class LocationTrackingService : Service() {
+             RecordingResume.clearReminder(this)
+             stopping.set(true)
+             isRunning = false
+-            if (::fused.isInitialized && ::callback.isInitialized) fused.removeLocationUpdates(callback)
++            cancelLocationWork()
+             stopForeground(STOP_FOREGROUND_REMOVE)
+             stopSelf(startId)
+             return START_NOT_STICKY
+@@ -286,7 +372,7 @@ class LocationTrackingService : Service() {
+     override fun onDestroy() {
+         stopping.set(true)
+         isRunning = false
+-        if (::fused.isInitialized && ::callback.isInitialized) fused.removeLocationUpdates(callback)
++        cancelLocationWork()
+         sendBroadcast(Intent(ACTION_TRACK_UPDATED).setPackage(packageName).putExtra("stopped", true))
+         // shutdown() drains already accepted fixes in order, then closes SQLite.
+         // This executor is owned by the service and is shut down only here. Queue
+diff --git a/app/src/main/java/com/earthunlock/app/MainActivity.kt b/app/src/main/java/com/earthunlock/app/MainActivity.kt
+index b332034..4bccbe1 100644
+--- a/app/src/main/java/com/earthunlock/app/MainActivity.kt
++++ b/app/src/main/java/com/earthunlock/app/MainActivity.kt
+@@ -100,6 +100,7 @@ class MainActivity : Activity() {
+ 
+     private val trackingReceiver = object : BroadcastReceiver() {
+         override fun onReceive(context: Context?, intent: Intent?) {
++            if (intent?.getBooleanExtra("modeChanged", false) == true) { refreshTrackingStatus(); return }
+             val now = android.os.SystemClock.elapsedRealtime()
+             if (now - lastLiveFogRefreshAt >= 10_000L) {
+                 lastLiveFogRefreshAt = now
+@@ -705,50 +706,74 @@ class MainActivity : Activity() {
+             }, 9)
+         }
+ 
+-        val account = BrandUi.section(this)
++        val account = BrandUi.section(this).apply { setPadding(dp(12), dp(9), dp(12), dp(9)) }
+         BrandUi.append(account, BrandUi.heading(this, getString(R.string.setup_google), R.drawable.ic_brand_profile), 0)
+-        BrandUi.append(account, BrandUi.status(this,
+-            getString(if (connected) R.string.account_connected else R.string.account_unconnected), connected), 8)
++        BrandUi.append(account, BrandUi.label(this,
++            getString(if (connected) R.string.account_connected else R.string.account_unconnected),
++            13f, if (connected) BrandUi.lime else BrandUi.muted, true).apply {
++            if (connected) setCompoundDrawablesRelative(BrandUi.icon(this@MainActivity, R.drawable.ic_brand_check, BrandUi.lime, 16), null, null, null)
++            compoundDrawablePadding = dp(5)
++        }, 4)
+         if (connected && !user?.email.isNullOrBlank())
+-            BrandUi.append(account, BrandUi.label(this, user?.email.orEmpty(), 13f), 6)
++            BrandUi.append(account, BrandUi.label(this, user?.email.orEmpty(), 13f), 3)
+         if (!connected) action(account, R.string.account_connect, R.drawable.ic_brand_profile, primary = true) {
+             dialog.dismiss(); startGoogleRecoveryFlow(restoreExisting = false)
+         }
+         BrandUi.append(body, account, 0)
+ 
+-        val backup = BrandUi.section(this)
++        val backup = BrandUi.section(this).apply { setPadding(dp(12), dp(9), dp(12), dp(9)) }
+         BrandUi.append(backup, BrandUi.heading(this, getString(R.string.setup_backup), R.drawable.ic_brand_cloud), 0)
+-        BrandUi.append(backup, BrandUi.status(this,
+-            getString(if (enabled) R.string.backup_enabled else R.string.backup_disabled), enabled), 8)
++        val toggle = android.widget.Switch(this).apply {
++            text = getString(if (enabled) R.string.backup_enabled else R.string.backup_disabled)
++            isChecked = enabled
++            isEnabled = connected || enabled
++            setTextColor(BrandUi.white)
++            textSize = 13f
++            minimumHeight = dp(48)
++            switchPadding = dp(12)
++            val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
++            thumbTintList = android.content.res.ColorStateList(states, intArrayOf(BrandUi.lime, BrandUi.muted))
++            trackTintList = android.content.res.ColorStateList(states, intArrayOf(android.graphics.Color.rgb(62, 100, 61), BrandUi.border))
++            setOnCheckedChangeListener { _, checked ->
++                if (checked != enabled) {
++                    dialog.dismiss()
++                    if (checked) confirmCloudBackupOptIn { showAccountAndBackup() }
++                    else BrandDialog.Builder(this@MainActivity).setTitle(R.string.backup_off)
++                        .setHeaderIcon(R.drawable.ic_brand_cloud).setMessage(R.string.backup_off_note)
++                        .setNegativeButton(R.string.cancel) { _, _ -> showAccountAndBackup() }
++                        .setPositiveButton(R.string.backup_off) { _, _ ->
++                            FirebaseBackupManager.setEnabled(this@MainActivity, false); showAccountAndBackup()
++                        }.show()
++                }
++            }
++        }
++        BrandUi.append(backup, toggle, 2)
+         val lastBackup = BrandUi.label(this, getString(R.string.backup_checking), 13f)
+-        BrandUi.append(backup, lastBackup, 8)
++        BrandUi.append(backup, lastBackup, 2)
+         val fullBackup = FirebaseBackupManager.isTimelineEnabled(this)
+-        BrandUi.append(backup, BrandUi.label(this, getString(if (fullBackup) R.string.backup_scope_full else R.string.backup_scope), 12f), 6)
+-        if (enabled) {
+-            action(backup, R.string.backup_now, R.drawable.ic_brand_refresh, primary = true) { dialog.dismiss(); syncBackupNow() }
+-            if (connected) action(backup, R.string.backup_change_scope, R.drawable.ic_brand_gear) {
+-                dialog.dismiss(); confirmCloudBackupOptIn { showAccountAndBackup() }
+-            }
+-            action(backup, R.string.backup_off, R.drawable.ic_brand_gear) {
++        BrandUi.append(backup, BrandUi.button(this,
++            getString(if (fullBackup) R.string.backup_scope_short_full else R.string.backup_scope_short_map),
++            iconId = R.drawable.ic_brand_info, row = true).apply {
++            setOnClickListener {
+                 dialog.dismiss()
+-                BrandDialog.Builder(this).setTitle(R.string.backup_off)
+-                    .setHeaderIcon(R.drawable.ic_brand_cloud)
+-                    .setMessage(R.string.backup_off_note)
+-                    .setNegativeButton(R.string.cancel) { _, _ -> showAccountAndBackup() }
+-                    .setPositiveButton(R.string.backup_off) { _, _ ->
+-                        FirebaseBackupManager.setEnabled(this, false); showAccountAndBackup()
+-                    }.show()
+-            }
+-        } else if (connected) {
+-            action(backup, R.string.setup_backup_accept, R.drawable.ic_brand_cloud, primary = true) {
+-                dialog.dismiss(); confirmCloudBackupOptIn { showAccountAndBackup() }
++                val detail = BrandDialog.Builder(this@MainActivity).setTitle(R.string.backup_change_scope)
++                    .setHeaderIcon(R.drawable.ic_brand_info)
++                    .setMessage(getString(if (fullBackup) R.string.backup_scope_full else R.string.backup_scope))
++                    .setNegativeButton(R.string.close) { _, _ -> showAccountAndBackup() }
++                if (enabled && connected) detail.setPositiveButton(R.string.backup_change_scope) { _, _ ->
++                    confirmCloudBackupOptIn { showAccountAndBackup() }
++                }
++                detail.show()
+             }
+-        } else {
+-            BrandUi.append(backup, BrandUi.label(this, getString(R.string.setup_google_first), 12f), 6)
++        }, 4)
++        if (enabled) {
++            action(backup, R.string.backup_now, R.drawable.ic_brand_refresh, primary = true) { dialog.dismiss(); syncBackupNow() }
++        } else if (!connected) {
++            BrandUi.append(backup, BrandUi.label(this, getString(R.string.setup_google_first), 12f), 4)
+         }
+-        BrandUi.append(body, backup, 10)
++        BrandUi.append(body, backup, 8)
+ 
+-        val restore = BrandUi.section(this)
++        val restore = BrandUi.section(this).apply { setPadding(dp(12), dp(9), dp(12), dp(9)) }
+         BrandUi.append(restore, BrandUi.heading(this, getString(R.string.account_restore_heading), R.drawable.ic_brand_restore), 0)
+         BrandUi.append(restore, BrandUi.label(this, getString(R.string.account_restore_description), 13f), 6)
+         action(restore, R.string.account_restore, R.drawable.ic_brand_restore) {
+@@ -759,12 +784,12 @@ class MainActivity : Activity() {
+                 .setNegativeButton(R.string.cancel) { _, _ -> showAccountAndBackup() }
+                 .setPositiveButton(R.string.account_restore) { _, _ -> startGoogleRecoveryFlow(true) }.show()
+         }
+-        BrandUi.append(body, restore, 10)
++        BrandUi.append(body, restore, 8)
+         val management = BrandUi.button(this, getString(R.string.account_management),
+             iconId = R.drawable.ic_brand_gear, row = true).apply {
+             setOnClickListener { dialog.dismiss(); showAccountManagement() }
+         }
+-        BrandUi.append(body, management, 12)
++        BrandUi.append(body, management, 8)
+         dialog.show()
+         FirebaseBackupManager.getLastSuccessfulBackup(this) { last ->
+             runOnUiThread {
+@@ -1337,6 +1362,7 @@ class MainActivity : Activity() {
+         val pending = startRequestedAt != 0L
+         val resumeNeeded = !running && !pending && RecordingResume.enabled(this) && RecordingResume.requested(this)
+         val label = getString(when {
++            running && LocationTrackingService.isInStandby -> R.string.dashboard_standby
+             running -> R.string.dashboard_recording
+             pending -> R.string.dashboard_starting
+             resumeNeeded -> R.string.resume_paused
+@@ -1346,6 +1372,7 @@ class MainActivity : Activity() {
+             trackingStatusText.text = label
+             trackingStatusText.setTextColor(if (running) Color.rgb(177, 235, 111) else Color.rgb(193, 212, 222))
+             trackingStatusText.contentDescription = getString(when {
++                running && LocationTrackingService.isInStandby -> R.string.tracking_standby_text
+                 running -> R.string.tracking_active
+                 pending -> R.string.tracking_requested
+                 resumeNeeded -> R.string.resume_paused
+diff --git a/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt b/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt
+new file mode 100644
+index 0000000..648d542
+--- /dev/null
++++ b/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt
+@@ -0,0 +1,94 @@
++package com.earthunlock.app
++
++import kotlin.math.max
++
++/**
++ * Location quality alone does not prove movement. Keep unconfirmed fixes in memory
++ * and require reliable speed or coherent displacement before permanently recording.
++ * No road snapping, synthetic interpolation across gaps or rewriting old history.
++ */
++internal class PreciseMovementFilter {
++    data class Sample(val point: TrackPoint, val speed: Float? = null, val speedAccuracy: Float? = null, val bearing: Float? = null)
++    data class Result(val points: List<Sample> = emptyList(), val moving: Boolean = false, val startsSegment: Boolean = false)
++    private var anchor: Sample? = null
++    private var candidate: Sample? = null
++    private var lastSeen = 0L
++    private var movingUntil = 0L
++    private var needsSegment = true
++
++    fun pause() {
++        candidate = null
++        movingUntil = 0
++        needsSegment = true
++    }
++
++    fun accept(sample: Sample): Result {
++        val p = sample.point
++        if (!TrackMath.isValidFix(p.lat,p.lon,p.accuracy,p.time) || p.time <= lastSeen) return Result()
++        lastSeen = p.time
++        val a = anchor
++        if (a == null) {
++            val first = candidate
++            candidate = sample
++            if (first == null || p.time - first.point.time > 30_000) return Result()
++            val gap = distance(first.point,p)
++            val moving = trustedSpeed(sample) && plausible(first,sample) && gap >= 3.0
++            // A first stable location is allowed, but two unrelated fixes are not a route.
++            if (!moving && gap > max(15.0, (first.point.accuracy+p.accuracy).toDouble())) return Result()
++            anchor = sample; candidate = null; needsSegment = false
++            if (moving) movingUntil = p.time + 12_000
++            return Result(if (moving) listOf(first,sample) else listOf(sample), moving, true)
++        }
++        val dt = p.time - a.point.time
++        val delta = distance(a.point,p)
++        if (delta < 3.0) {
++            candidate = null
++            return Result()
++        }
++        // An observed jump can start a new segment only after fresh corroboration.
++        val gap = dt > 120_000 || needsSegment
++        val strongSpeed = trustedSpeed(sample) && (gap || plausible(a,sample))
++        val continuing = !gap && p.time <= movingUntil && plausible(a,sample) &&
++            delta <= max(20.0, 5.0*dt/1000.0 + a.point.accuracy + p.accuracy) &&
++            (sample.speedAccuracy == null || sample.speed == null || sample.speed + sample.speedAccuracy >= 0.45f)
++        if (strongSpeed || continuing) {
++            val split = gap || !plausible(a,sample)
++            val buffered = candidate?.takeIf { it.point.time > a.point.time && plausible(it,sample) &&
++                distance(it.point,p) >= 3.0 && (split || plausible(a,it)) }
++            val points = if (buffered != null) listOf(buffered,sample) else listOf(sample)
++            anchor = sample; candidate = null; needsSegment = false
++            if (strongSpeed) movingUntil = p.time + 12_000
++            return Result(points,true,split)
++        }
++        val b = candidate
++        if (b != null && p.time-b.point.time in 1L..30_000L && distance(b.point,p) < 3.0) return Result()
++        candidate = sample
++        if (b == null || p.time - b.point.time !in 1L..30_000L || !plausible(b,sample)) return Result()
++        val firstDistance = distance(a.point,b.point)
++        val step = distance(b.point,p)
++        // Require progressive displacement beyond both accuracy estimates. A
++        // stationary excursion followed by a return or repeat is not confirmed.
++        val uncertainty = max(8.0,(a.point.accuracy+p.accuracy).toDouble())
++        val coherent = firstDistance >= 3.0 && step >= 3.0 && delta >= uncertainty &&
++            delta >= firstDistance + max(2.0,step*0.45)
++        if (!coherent || (!gap && !plausible(a,b))) return Result()
++        anchor = sample; candidate = null; needsSegment = false
++        movingUntil = p.time + 12_000
++        return Result(listOf(b,sample),true,gap)
++    }
++
++    private fun distance(a: TrackPoint,b: TrackPoint) = TrackMath.haversineMeters(a.lat,a.lon,b.lat,b.lon)
++    private fun trustedSpeed(s: Sample): Boolean = s.speed?.let { speed ->
++        val error = s.speedAccuracy ?: return false
++        speed.isFinite() && error.isFinite() && error >= 0f && speed <= 45f && speed-error >= 0.55f
++    } == true
++    private fun plausible(a: Sample,b: Sample): Boolean {
++        if (TrackMath.validSegmentDistanceMeters(a.point,b.point) <= 0) return false
++        val speed = b.speed
++        val error = b.speedAccuracy
++        if (speed == null || error == null || !speed.isFinite() || !error.isFinite() || error < 0f) return true
++        val seconds = (b.point.time-a.point.time)/1000.0
++        val allowance = max(18.0,(speed+2*error+2).coerceAtLeast(0f)*seconds + a.point.accuracy+b.point.accuracy)
++        return distance(a.point,b.point) <= allowance
++    }
++}
+diff --git a/app/src/main/java/com/earthunlock/app/TimelineActivity.kt b/app/src/main/java/com/earthunlock/app/TimelineActivity.kt
+index d829649..5576e60 100644
+--- a/app/src/main/java/com/earthunlock/app/TimelineActivity.kt
++++ b/app/src/main/java/com/earthunlock/app/TimelineActivity.kt
+@@ -66,7 +66,14 @@ class TimelineActivity : Activity() {
+     private var month = YearMonth.from(selected)
+     private var days: Map<LocalDate, TimelineDay> = emptyMap()
+     private var loadedMonth: YearMonth? = null
+-    private val wideViewport: Boolean get() = resources.configuration.screenWidthDp >= 600
++    private var measuredWidthDp = 0
++    private var measuredHeightDp = 0
++    private var lastLayoutDensity = 0f
++    private var lastLayoutFontScale = 0f
++    private val spacers = mutableListOf<Triple<View,Int,Int>>()
++    private data class SavedViewport(val date: LocalDate,val lat: Double,val lon: Double,val zoom: Double)
++    private var savedViewport: SavedViewport? = null
++    private val wideViewport: Boolean get() = (if (measuredWidthDp > 0) measuredWidthDp else resources.configuration.screenWidthDp) >= 600
+     private val compactWide: Boolean get() = wideViewport && resources.configuration.fontScale <= 1.15f
+     private val locale: Locale get() = resources.configuration.locales[0]
+     private fun dp(n: Int) = (n * resources.displayMetrics.density + .5f).toInt()
+@@ -88,7 +95,17 @@ class TimelineActivity : Activity() {
+             background = shape(white, 12); setOnClickListener { click() }
+         }
+     private fun widthHeight(w: Int, h: Int) = LinearLayout.LayoutParams(w, h)
+-    private fun spacer(parent: LinearLayout, height: Int) = parent.addView(View(this), widthHeight(-1, dp(height)))
++    private fun spacer(parent: LinearLayout, compact: Int, normal: Int) {
++        val view = View(this)
++        spacers.add(Triple(view,compact,normal))
++        parent.addView(view,widthHeight(-1,dp(if (compactWide) compact else normal)))
++    }
++    private fun rememberViewport() {
++        if (::map.isInitialized && map.visibility == View.VISIBLE && map.width > 0) {
++            val center = map.mapCenter
++            savedViewport = SavedViewport(selected,center.latitude,center.longitude,map.zoomLevelDouble)
++        }
++    }
+     private fun dateFormat(pattern: Int, date: LocalDate) =
+         date.format(DateTimeFormatter.ofPattern(getString(pattern), locale))
+     private fun meters(value: Double) = String.format(locale, "%,.1f km", value / 1000.0)
+@@ -101,6 +118,9 @@ class TimelineActivity : Activity() {
+         selected = savedInstanceState?.getString("date")?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+             ?.coerceAtMost(today) ?: today
+         month = YearMonth.from(selected)
++        if (savedInstanceState?.containsKey("routeZoom") == true) {
++            savedViewport = SavedViewport(selected,savedInstanceState.getDouble("routeLat"),savedInstanceState.getDouble("routeLon"),savedInstanceState.getDouble("routeZoom"))
++        }
+         store = TrackStore(applicationContext)
+         WindowCompat.setDecorFitsSystemWindows(window, false)
+         WindowCompat.getInsetsController(window, window.decorView).apply {
+@@ -145,12 +165,12 @@ class TimelineActivity : Activity() {
+         body.addView(navigation)
+         monthlyTotal = label("", 15f, muted).apply { gravity = Gravity.CENTER }
+         body.addView(monthlyTotal, widthHeight(-1, -2))
+-        spacer(body, if (compactWide) 5 else 12)
++        spacer(body, 5, 12)
+         calendar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+         body.addView(calendar, widthHeight(-1, -2))
+-        spacer(body, if (compactWide) 5 else 12)
++        spacer(body, 5, 12)
+         body.addView(View(this).apply { setBackgroundColor(Color.rgb(226, 231, 228)) }, widthHeight(-1, dp(1)))
+-        spacer(body, if (compactWide) 5 else 12)
++        spacer(body, 5, 12)
+         dateText = label("", 20f, ink, true)
+         // The clickable licence credit remains visible immediately adjacent to
+         // the map whenever tiles are visible. No overlay obscures the route.
+@@ -164,7 +184,7 @@ class TimelineActivity : Activity() {
+             visibility = View.INVISIBLE
+         }
+         body.addView(TimelineDateHeader(this, dateText, attribution, dp(8)), widthHeight(-1, -2))
+-        spacer(body, if (compactWide) 3 else 6)
++        spacer(body, 3, 6)
+ 
+         // The rounded map shows ONLY the selected day's route; it is not a snapshot of all-time fog.
+         mapFrame = FrameLayout(this).apply { background = shape(Color.rgb(237, 241, 237), 17); clipToOutline = true }
+@@ -230,7 +250,7 @@ class TimelineActivity : Activity() {
+         val mapHeight = (resources.configuration.screenHeightDp * 0.36f).toInt().coerceIn(254, 288)
+         body.addView(mapFrame, widthHeight(-1, dp(mapHeight)))
+         scroll.routeMap = mapFrame
+-        spacer(body, if (compactWide) 5 else 12)
++        spacer(body, 5, 12)
+         val metrics = LinearLayout(this).apply { gravity = Gravity.CENTER }
+         fun metric(title: Int): TextView {
+             val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
+@@ -244,8 +264,34 @@ class TimelineActivity : Activity() {
+         metrics.addView(View(this).apply { setBackgroundColor(Color.rgb(226,231,228)) }, widthHeight(dp(1), dp(40)))
+         areaText = metric(R.string.timeline_area)
+         body.addView(metrics, widthHeight(-1, -2))
++        // Use the actual laid-out window, not only the configuration at Activity entry.
++        fun adaptViewport() {
++            val density = resources.displayMetrics.density
++            val w = ((root.width-root.paddingLeft-root.paddingRight)/density).toInt()
++            val h = ((root.height-root.paddingTop-root.paddingBottom)/density).toInt()
++            val font = resources.configuration.fontScale
++            if (w <= 0 || h <= 0 || (w == measuredWidthDp && h == measuredHeightDp &&
++                density == lastLayoutDensity && font == lastLayoutFontScale)) return
++            measuredWidthDp = w; measuredHeightDp = h; lastLayoutDensity = density; lastLayoutFontScale = font
++            val scrollWidth = if (wideViewport) dp(minOf(680,w)) else -1
++            scroll.layoutParams = (scroll.layoutParams as LinearLayout.LayoutParams).apply { width = scrollWidth }
++            scroll.fitMap = compactWide
++            scroll.minimumMap = dp(156)
++            body.setPadding(dp(14),dp(if (compactWide) 4 else 8),dp(14),dp(if (compactWide) 8 else 18))
++            spacers.forEach { (view,compact,normal) ->
++                view.layoutParams = view.layoutParams.apply { height = dp(if (compactWide) compact else normal) }
++            }
++            if (!compactWide) mapFrame.layoutParams = mapFrame.layoutParams.apply {
++                height = dp((h * 0.36f).toInt().coerceIn(254,288))
++            }
++            renderCalendar()
++            scroll.requestLayout()
++            if (compactWide) scroll.post { scroll.scrollTo(0,0); updateAttributionFallback() }
++        }
++        root.addOnLayoutChangeListener { _,_,_,_,_,_,_,_,_ -> adaptViewport() }
+         setContentView(root)
+         ViewCompat.requestApplyInsets(root)
++        root.post { adaptViewport() }
+         renderCalendar()
+     }
+ 
+@@ -355,7 +401,12 @@ class TimelineActivity : Activity() {
+         mapFrame.post { updateAttributionFallback() }
+         map.post {
+             if (id == generation && !isFinishing && !isDestroyed) {
+-                overlay.fit(map)
++                val viewport = savedViewport?.takeIf { it.date == selected }
++                if (viewport != null) {
++                    map.controller.setZoom(viewport.zoom)
++                    map.controller.setCenter(org.osmdroid.util.GeoPoint(viewport.lat,viewport.lon))
++                    savedViewport = null
++                } else overlay.fit(map)
+                 map.setUseDataConnection(true)
+                 map.invalidate()
+             }
+@@ -388,6 +439,7 @@ class TimelineActivity : Activity() {
+     override fun onResume() {
+         super.onResume()
+         if (::map.isInitialized) {
++            rememberViewport()
+             map.onResume()
+             zone = ZoneId.systemDefault(); today = LocalDate.now(zone)
+             selected = selected.coerceAtMost(today); month = YearMonth.from(selected)
+@@ -396,7 +448,12 @@ class TimelineActivity : Activity() {
+     }
+     override fun onPause() { if (::map.isInitialized) map.onPause(); super.onPause() }
+     override fun onSaveInstanceState(outState: Bundle) {
+-        outState.putString("date", selected.toString()); super.onSaveInstanceState(outState)
++        rememberViewport()
++        outState.putString("date", selected.toString())
++        savedViewport?.takeIf { it.date == selected }?.let {
++            outState.putDouble("routeLat",it.lat); outState.putDouble("routeLon",it.lon); outState.putDouble("routeZoom",it.zoom)
++        }
++        super.onSaveInstanceState(outState)
+     }
+     override fun onDestroy() {
+         generation++; pending?.cancel(true)
+@@ -413,8 +470,8 @@ class TimelineActivity : Activity() {
+  * the route map occupy the remaining viewport. Keep the normal handset layout
+  * and allow scrolling if a short window or large text requires more space.
+  */
+-private class TimelineViewportScroll(context: Context, private val minimumMap: Int,
+-                                     private val fitMap: Boolean) : ScrollView(context) {
++private class TimelineViewportScroll(context: Context, var minimumMap: Int,
++                                     var fitMap: Boolean) : ScrollView(context) {
+     var routeMap: View? = null
+     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+         val route = routeMap
+diff --git a/app/src/main/java/com/earthunlock/app/TrackingPowerPolicy.kt b/app/src/main/java/com/earthunlock/app/TrackingPowerPolicy.kt
+index 79f7993..e36d015 100644
+--- a/app/src/main/java/com/earthunlock/app/TrackingPowerPolicy.kt
++++ b/app/src/main/java/com/earthunlock/app/TrackingPowerPolicy.kt
+@@ -10,3 +10,18 @@ internal object TrackingPowerPolicy {
+         speedMetersPerSecond >= MOVING_SPEED_METERS_PER_SECOND ||
+             displacementMeters >= MOVING_DISPLACEMENT_METERS
+ }
++
++/** All intervals are elapsed-realtime milliseconds, independent of wall clock. */
++internal class RecordingPowerState {
++    var standby = false
++        private set
++    var deadline = 0L
++        private set
++    fun start(now: Long, probe: Boolean = false) {
++        standby = false
++        deadline = now + if (probe) 25_000L else 60_000L
++    }
++    fun moving(now: Long) { if (!standby) deadline = now + 60_000L }
++    fun rest(now: Long, motionSensorArmed: Boolean = false) { standby = true; deadline = now + if (motionSensorArmed) 180_000L else 90_000L }
++    fun due(now: Long) = now >= deadline
++}
+diff --git a/app/src/main/res/drawable/ic_brand_restore.xml b/app/src/main/res/drawable/ic_brand_restore.xml
+index 609563a..f70c425 100644
+--- a/app/src/main/res/drawable/ic_brand_restore.xml
++++ b/app/src/main/res/drawable/ic_brand_restore.xml
+@@ -1,5 +1,3 @@
+ <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+-    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M4,12h16"/>
+-    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M10,6l-6,6l6,6"/>
+-    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M20,6v12"/>
++    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M7,17H6a4,4 0,0 1,-0.4,-8A6,6 0,0 1,17,7a5,5 0,0 1,1,10h-1M12,12v9M8,17l4,4l4,-4"/>
+ </vector>
+diff --git a/app/src/main/res/values-ja/strings.xml b/app/src/main/res/values-ja/strings.xml
+index 858a32e..c34cba9 100644
+--- a/app/src/main/res/values-ja/strings.xml
++++ b/app/src/main/res/values-ja/strings.xml
+@@ -115,7 +115,7 @@
+     <string name="language_japanese">日本語</string>
+     <string name="permission_required_body">移動経路の周囲12mの地図を公開するには正確な位置情報が必要です。アプリ設定で許可してから再試行してください。</string>
+     <string name="location_disclosure_body">MY EARTH は、記録を明示的に開始した場合にのみ GPS の緯度・経度、精度、測定時刻を処理し、現在地を表示して通った道の周辺の地図を公開します。\n\n記録を停止するまで、画面が消えているときや他のアプリを使用中も Android のフォアグラウンドサービスで位置情報の記録を継続し、記録通知を表示します。\n\n元の GPS 座標と時系列の移動経路は端末内に保存します。地図のみのバックアップに同意した場合、公開済みの 5m 地図セル識別子を Firebase に保存します。地図と足あとに別途同意した場合に限り GPS 座標、精度、経路、時刻も復元目的で保存します。地図表示のためタイル提供元へ地図領域のリクエストを送信する場合があります。\n\n同意しない場合は位置情報の権限を要求せず、記録を開始しません。</string>
+-    <string name="privacy_body">MY EARTH プライバシーポリシー（0.10.59）\n運営者・お問い合わせ：MY EARTH · headjin486@gmail.com\n\n1. 取り扱う情報と目的\n記録を開始した場合、GPS の緯度・経度、精度、時刻を処理し、現在地の表示、訪問済み地図の公開、記録統計を提供します。Firebase Authentication は匿名 ID と任意の Google アカウントの連携・復元に利用します。\n\n2. 位置情報の記録\n記録は利用者が開始し、アプリまたは通知から停止できます。画面が消えているときや他のアプリを使用中もフォアグラウンドサービスで記録します。再起動後の自動再開は別途同意し、正確な位置情報、バックグラウンド位置情報、通知を許可し、再起動または更新前に記録中だった場合に限り、アプリを閉じているときや使用していないときにも位置情報を収集します。自動再開の無効化、記録の停止、権限の取り消しが可能です。\n\n3. 保存と保持\n元の GPS 座標、時刻、移動経路は端末内のアプリ専用 SQLite に保存され、地図と足あとのバックアップに別途同意した場合のみクラウドにも保存されます。アプリデータの消去またはアンインストールにより端末内の記録は削除されます。Android の自動バックアップは無効です。地図のみのバックアップに同意した場合、公開済みの 5m 地図セル識別子を Firebase Cloud Firestore のソウルリージョンに UID ごとに保存します。足あとのバックアップに別途同意した場合、既存端末の GPS 座標、精度、測定時刻、移動経路、確認可能な新規公開面積もバックアップと復元の目的で UID ごとに Firebase に保存されます。新規バックアップ設定には Google 連携が必要です。旧匿名バックアップは連携するまで既存 UID に紐づきます。バックアップの無効化と削除は別の操作であり、クラウドのデータは削除を要求するまで保存されます。\n\n4. 外部サービス\nFirebase Authentication：認証とアカウント連携。Cloud Firestore：任意の地図および別途同意した足あとのバックアップ。OpenStreetMap ベースの地図提供元：地図表示のため IP アドレス、リクエストした地図領域、アクセス時刻が処理される場合があります。広告や分析目的で位置情報は収集しません。\n\n5. 利用者の選択\nAndroid の設定から権限を取り消し、アプリから記録、自動再開、バックアップを停止できます。アカウントおよびクラウドデータの削除を要求できます。端末内の記録とクラウドバックアップは別々です。\n\n6. お問い合わせ\nheadjin486@gmail.com</string>
++    <string name="privacy_body">MY EARTH プライバシーポリシー（0.10.60）\n運営者・お問い合わせ：MY EARTH · headjin486@gmail.com\n\n1. 取り扱う情報と目的\n記録を開始した場合、GPS の緯度・経度、精度、時刻を処理し、現在地の表示、訪問済み地図の公開、記録統計を提供します。Firebase Authentication は匿名 ID と任意の Google アカウントの連携・復元に利用します。\n\n2. 位置情報の記録\n記録は利用者が開始し、アプリまたは通知から停止できます。画面が消えているときや他のアプリを使用中もフォアグラウンドサービスで記録します。再起動後の自動再開は別途同意し、正確な位置情報、バックグラウンド位置情報、通知を許可し、再起動または更新前に記録中だった場合に限り、アプリを閉じているときや使用していないときにも位置情報を収集します。自動再開の無効化、記録の停止、権限の取り消しが可能です。\n\n3. 保存と保持\n元の GPS 座標、時刻、移動経路は端末内のアプリ専用 SQLite に保存され、地図と足あとのバックアップに別途同意した場合のみクラウドにも保存されます。アプリデータの消去またはアンインストールにより端末内の記録は削除されます。Android の自動バックアップは無効です。地図のみのバックアップに同意した場合、公開済みの 5m 地図セル識別子を Firebase Cloud Firestore のソウルリージョンに UID ごとに保存します。足あとのバックアップに別途同意した場合、既存端末の GPS 座標、精度、測定時刻、移動経路、確認可能な新規公開面積もバックアップと復元の目的で UID ごとに Firebase に保存されます。新規バックアップ設定には Google 連携が必要です。旧匿名バックアップは連携するまで既存 UID に紐づきます。バックアップの無効化と削除は別の操作であり、クラウドのデータは削除を要求するまで保存されます。\n\n4. 外部サービス\nFirebase Authentication：認証とアカウント連携。Cloud Firestore：任意の地図および別途同意した足あとのバックアップ。OpenStreetMap ベースの地図提供元：地図表示のため IP アドレス、リクエストした地図領域、アクセス時刻が処理される場合があります。広告や分析目的で位置情報は収集しません。\n\n5. 利用者の選択\nAndroid の設定から権限を取り消し、アプリから記録、自動再開、バックアップを停止できます。アカウントおよびクラウドデータの削除を要求できます。端末内の記録とクラウドバックアップは別々です。\n\n6. お問い合わせ\nheadjin486@gmail.com</string>
+     <string name="menu_profile">マイプロフィール</string>
+     <string name="menu_account">アカウントとバックアップ</string>
+     <string name="menu_location">位置情報と記録設定</string>
+@@ -234,4 +234,9 @@
+     <string name="backup_full_partial">地図のバックアップは完了しましたが、足あとは完了していません。接続後に再試行してください。</string>
+     <string name="backup_sync_failed">バックアップを完了できませんでした。通信とアカウントを確認して再試行してください。</string>
+     <string name="backup_timeline_progress">足あとを同期中…</string>
++    <string name="tracking_standby_title">MY EARTH · 省電力待機中</string>
++    <string name="tracking_standby_text">移動を検知すると高精度記録を自動再開します</string>
++    <string name="dashboard_standby">● 省電力待機中</string>
++    <string name="backup_scope_short_map">バックアップ範囲 · 地図のみ</string>
++    <string name="backup_scope_short_full">バックアップ範囲 · 地図と足あと</string>
+ </resources>
+\ No newline at end of file
+diff --git a/app/src/main/res/values-ko/strings.xml b/app/src/main/res/values-ko/strings.xml
+index 85ea707..04f5283 100644
+--- a/app/src/main/res/values-ko/strings.xml
++++ b/app/src/main/res/values-ko/strings.xml
+@@ -43,7 +43,7 @@
+     <string name="save">저장</string>
+     <string name="nickname_invalid">2~12자 문자·숫자·밑줄만 사용할 수 있습니다.</string>
+     <string name="privacy_title">MY EARTH 개인정보 처리 안내</string>
+-    <string name="privacy_body">MY EARTH 개인정보 처리방침 (0.10.59)\n운영자 및 문의: MY EARTH · headjin486@gmail.com\n\n1. 처리하는 정보와 목적\n사용자가 시작한 발자취 기록을 위해 GPS 위도·경도, 정확도, 시각을 처리하여 현재 위치, 지도 해금, 이동 통계를 제공합니다. Firebase 인증은 익명 UID 및 선택한 Google 계정 연결·복구에 이용합니다.\n\n2. 위치 기록\n기록은 사용자가 직접 시작하고 앱 또는 알림에서 종료할 수 있습니다. 화면이 꺼지거나 다른 앱을 사용하는 동안에도 포그라운드 서비스가 위치를 처리합니다. 재부팅·업데이트 후 자동 재개는 별도로 동의하고 정확한 위치·항상 허용·알림 권한을 허용한 경우에만 사용하며, 재부팅 또는 업데이트 전 기록이 진행 중이었을 때 앱이 닫혀 있거나 사용 중이 아닐 때에도 위치를 수집합니다. 자동 재개를 끄거나 기록을 종료하거나 권한을 철회할 수 있습니다.\n\n3. 저장 및 보유\n원본 GPS 좌표, 시각 및 이동 경로는 기기 내부 앱 전용 SQLite에 저장되며 지도와 발자취 백업에 별도로 동의한 경우에만 클라우드에도 저장합니다. 앱 데이터 삭제 또는 제거 시 로컬 기록은 삭제됩니다. Android 자동 백업은 꺼져 있습니다. 지도만 백업하기로 동의한 경우 해금된 5m 지도 셀 식별자를 Firebase Cloud Firestore 서울 리전에 UID별로 보관합니다. 발자취 백업에 별도로 동의하면 기존 기기의 GPS 좌표, 정확도, 측정 시각, 경로와 확인 가능한 신규 공개 면적도 UID별 Firebase에 백업·복원 목적으로 보관합니다. 새 백업 설정에는 Google 연결이 필요하며 이전 익명 계정 백업은 연결하기 전까지 기존 UID에 귀속됩니다. 백업 끄기와 서버 백업 삭제는 별개이며, 서버 백업은 이용자가 삭제할 때까지 보유합니다.\n\n4. 외부 서비스\nFirebase Authentication: 인증 및 Google 계정 연결. Firebase Cloud Firestore: 선택적 지도 및 별도 동의한 발자취 백업. OpenStreetMap 기반 지도 공급자: 지도 타일 요청 과정에서 IP, 요청 영역, 접속 시각 처리 가능. 광고·분석 목적으로 위치를 수집하지 않습니다.\n\n5. 이용자의 선택\nAndroid 설정에서 위치 및 알림 권한을 철회할 수 있고, 앱에서 기록·자동 재개·클라우드 백업을 끄거나 계정 및 클라우드 데이터 삭제를 요청할 수 있습니다. 서버 백업 삭제와 기기 내부 기록 삭제는 별개입니다.\n\n6. 문의\nheadjin486@gmail.com</string>
++    <string name="privacy_body">MY EARTH 개인정보 처리방침 (0.10.60)\n운영자 및 문의: MY EARTH · headjin486@gmail.com\n\n1. 처리하는 정보와 목적\n사용자가 시작한 발자취 기록을 위해 GPS 위도·경도, 정확도, 시각을 처리하여 현재 위치, 지도 해금, 이동 통계를 제공합니다. Firebase 인증은 익명 UID 및 선택한 Google 계정 연결·복구에 이용합니다.\n\n2. 위치 기록\n기록은 사용자가 직접 시작하고 앱 또는 알림에서 종료할 수 있습니다. 화면이 꺼지거나 다른 앱을 사용하는 동안에도 포그라운드 서비스가 위치를 처리합니다. 재부팅·업데이트 후 자동 재개는 별도로 동의하고 정확한 위치·항상 허용·알림 권한을 허용한 경우에만 사용하며, 재부팅 또는 업데이트 전 기록이 진행 중이었을 때 앱이 닫혀 있거나 사용 중이 아닐 때에도 위치를 수집합니다. 자동 재개를 끄거나 기록을 종료하거나 권한을 철회할 수 있습니다.\n\n3. 저장 및 보유\n원본 GPS 좌표, 시각 및 이동 경로는 기기 내부 앱 전용 SQLite에 저장되며 지도와 발자취 백업에 별도로 동의한 경우에만 클라우드에도 저장합니다. 앱 데이터 삭제 또는 제거 시 로컬 기록은 삭제됩니다. Android 자동 백업은 꺼져 있습니다. 지도만 백업하기로 동의한 경우 해금된 5m 지도 셀 식별자를 Firebase Cloud Firestore 서울 리전에 UID별로 보관합니다. 발자취 백업에 별도로 동의하면 기존 기기의 GPS 좌표, 정확도, 측정 시각, 경로와 확인 가능한 신규 공개 면적도 UID별 Firebase에 백업·복원 목적으로 보관합니다. 새 백업 설정에는 Google 연결이 필요하며 이전 익명 계정 백업은 연결하기 전까지 기존 UID에 귀속됩니다. 백업 끄기와 서버 백업 삭제는 별개이며, 서버 백업은 이용자가 삭제할 때까지 보유합니다.\n\n4. 외부 서비스\nFirebase Authentication: 인증 및 Google 계정 연결. Firebase Cloud Firestore: 선택적 지도 및 별도 동의한 발자취 백업. OpenStreetMap 기반 지도 공급자: 지도 타일 요청 과정에서 IP, 요청 영역, 접속 시각 처리 가능. 광고·분석 목적으로 위치를 수집하지 않습니다.\n\n5. 이용자의 선택\nAndroid 설정에서 위치 및 알림 권한을 철회할 수 있고, 앱에서 기록·자동 재개·클라우드 백업을 끄거나 계정 및 클라우드 데이터 삭제를 요청할 수 있습니다. 서버 백업 삭제와 기기 내부 기록 삭제는 별개입니다.\n\n6. 문의\nheadjin486@gmail.com</string>
+     <string name="brand_tagline">내가 걸어온 길, 나만의 지도가 되다.</string>\n    <string name="dashboard_menu">앱 메뉴</string>
+     <string name="dashboard_footsteps">👣 나의 발자취</string>
+     <string name="dashboard_earth_percent">지구 전체 지도 대비 %1$s</string>
+@@ -233,4 +233,9 @@
+     <string name="backup_full_partial">지도 백업은 완료했지만 발자취 백업은 완료하지 못했습니다. 연결 후 다시 시도해 주세요.</string>
+     <string name="backup_sync_failed">백업을 완료하지 못했습니다. 네트워크와 계정을 확인한 후 다시 시도해 주세요.</string>
+     <string name="backup_timeline_progress">발자취 동기화 중…</string>
++    <string name="tracking_standby_title">MY EARTH · 절전 대기 중</string>
++    <string name="tracking_standby_text">움직임 감지 대기 중 · 이동 시 자동 정밀 기록</string>
++    <string name="dashboard_standby">● 절전 대기 중</string>
++    <string name="backup_scope_short_map">백업 범위 · 지도만</string>
++    <string name="backup_scope_short_full">백업 범위 · 지도 + 발자취</string>
+ </resources>
+\ No newline at end of file
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index bbbee14..f4b1a8c 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -43,7 +43,7 @@
+     <string name="save">Save</string>
+     <string name="nickname_invalid">Use 2–12 letters, numbers, or underscores.</string>
+     <string name="privacy_title">MY EARTH Privacy Notice</string>
+-    <string name="privacy_body">MY EARTH Privacy Policy (0.10.59)\nOperator and inquiries: MY EARTH · headjin486@gmail.com\n\n1. Data and purpose\nWhen you start recording, GPS latitude, longitude, accuracy and time are processed to show your position, reveal visited map areas and calculate recording statistics. Firebase Authentication supports anonymous IDs and optional Google account linking and recovery.\n\n2. Location recording\nYou start recording yourself and can stop in the app or notification. The foreground service records while the screen is off or another app is open. Optional reboot or app-update auto-resume collects location even when the app is closed or not in use, only if you separately consent, allow precise and background location and notifications, and recording was active before reboot or update. Disable auto-resume, stop recording or revoke permissions at any time.\n\n3. Storage and retention\nGPS coordinates, timestamps and routes stay in app-private SQLite unless you explicitly choose map and footsteps backup. Clearing app data or uninstalling deletes local records. Android automatic backup is disabled. With map-only consent, unlocked 5 m map cell IDs are stored in Firebase Cloud Firestore\'s Seoul region by UID, when you separately opt in to backup. If you separately choose footsteps backup, GPS coordinates, accuracy, measurement timestamps, route segments and known daily reveal contributions are also stored under your Firebase UID for backup and restoration. Existing device records are included. New backup setup requires Google linking; older anonymous backups remain tied to their existing UID until linked. Disabling backup does not delete existing cloud data; it is retained until you request deletion.\n\n4. External services\nFirebase Authentication: authentication and account linking. Cloud Firestore: optional map and separately consented footsteps backup. OpenStreetMap-based tile provider: IP address, requested tile areas and access times may be processed for map display. Location is not collected for advertising or analytics.\n\n5. Your choices\nRevoke permissions in Android settings; stop recording or disable auto-resume and backup in the app. You may request deletion of your account and cloud data. Local history and cloud backups are separate.\n\n6. Contact\nheadjin486@gmail.com</string>
++    <string name="privacy_body">MY EARTH Privacy Policy (0.10.60)\nOperator and inquiries: MY EARTH · headjin486@gmail.com\n\n1. Data and purpose\nWhen you start recording, GPS latitude, longitude, accuracy and time are processed to show your position, reveal visited map areas and calculate recording statistics. Firebase Authentication supports anonymous IDs and optional Google account linking and recovery.\n\n2. Location recording\nYou start recording yourself and can stop in the app or notification. The foreground service records while the screen is off or another app is open. Optional reboot or app-update auto-resume collects location even when the app is closed or not in use, only if you separately consent, allow precise and background location and notifications, and recording was active before reboot or update. Disable auto-resume, stop recording or revoke permissions at any time.\n\n3. Storage and retention\nGPS coordinates, timestamps and routes stay in app-private SQLite unless you explicitly choose map and footsteps backup. Clearing app data or uninstalling deletes local records. Android automatic backup is disabled. With map-only consent, unlocked 5 m map cell IDs are stored in Firebase Cloud Firestore\'s Seoul region by UID, when you separately opt in to backup. If you separately choose footsteps backup, GPS coordinates, accuracy, measurement timestamps, route segments and known daily reveal contributions are also stored under your Firebase UID for backup and restoration. Existing device records are included. New backup setup requires Google linking; older anonymous backups remain tied to their existing UID until linked. Disabling backup does not delete existing cloud data; it is retained until you request deletion.\n\n4. External services\nFirebase Authentication: authentication and account linking. Cloud Firestore: optional map and separately consented footsteps backup. OpenStreetMap-based tile provider: IP address, requested tile areas and access times may be processed for map display. Location is not collected for advertising or analytics.\n\n5. Your choices\nRevoke permissions in Android settings; stop recording or disable auto-resume and backup in the app. You may request deletion of your account and cloud data. Local history and cloud backups are separate.\n\n6. Contact\nheadjin486@gmail.com</string>
+     <string name="brand_tagline">YOUR FOOTSTEPS. YOUR WORLD.</string>\n    <string name="dashboard_menu">App menu</string>
+     <string name="dashboard_footsteps">👣 My footsteps</string>
+     <string name="dashboard_earth_percent">Earth map share: %1$s</string>
+@@ -233,4 +233,9 @@
+     <string name="backup_full_partial">Map backup completed, but footsteps backup could not finish. Retry when connected.</string>
+     <string name="backup_sync_failed">Backup could not finish. Check your connection and account, then try again.</string>
+     <string name="backup_timeline_progress">Synchronizing footsteps…</string>
++    <string name="tracking_standby_title">MY EARTH · Standby</string>
++    <string name="tracking_standby_text">Waiting for movement · precise recording resumes automatically</string>
++    <string name="dashboard_standby">● Standby</string>
++    <string name="backup_scope_short_map">Backup scope · Map only</string>
++    <string name="backup_scope_short_full">Backup scope · Map + footsteps</string>
+ </resources>
+\ No newline at end of file
+diff --git a/app/src/test/java/com/earthunlock/app/PreciseMovementFilterTest.kt b/app/src/test/java/com/earthunlock/app/PreciseMovementFilterTest.kt
+new file mode 100644
+index 0000000..d26a520
+--- /dev/null
++++ b/app/src/test/java/com/earthunlock/app/PreciseMovementFilterTest.kt
+@@ -0,0 +1,56 @@
++package com.earthunlock.app
++
++import org.junit.Assert.*
++import org.junit.Test
++
++class PreciseMovementFilterTest {
++    private fun s(m: Double, sec: Long, accuracy: Float = 3f, speed: Float? = null, error: Float? = null) =
++        PreciseMovementFilter.Sample(TrackPoint(m/111195.0, 0.0, accuracy, 1_700_000_000_000L+sec*1000),speed,error)
++    private fun seeded() = PreciseMovementFilter().also {
++        assertTrue(it.accept(s(0.0,0)).points.isEmpty())
++        assertTrue(it.accept(s(0.0,3)).startsSegment)
++    }
++    @Test fun isolatedIndoorJumpAndReturnAreNotStored() {
++        val f = seeded()
++        assertTrue(f.accept(s(100.0,9)).points.isEmpty())
++        assertTrue(f.accept(s(100.0,12)).points.isEmpty())
++        assertTrue(f.accept(s(1.0,15)).points.isEmpty())
++    }
++    @Test fun stationaryJitterAndInaccurateFixesAreNotStored() {
++        val f = seeded()
++        for (i in 1..10) assertTrue(f.accept(s(if(i%2==0) 4.0 else -4.0,3L+i*3)).points.isEmpty())
++        assertTrue(f.accept(s(200.0,40,accuracy=50f)).points.isEmpty())
++    }
++    @Test fun progressiveWalkingRetainsBufferedPoint() {
++        val f = seeded()
++        assertTrue(f.accept(s(6.0,9)).points.isEmpty())
++        val result = f.accept(s(15.0,15))
++        assertTrue(result.moving); assertEquals(2,result.points.size); assertFalse(result.startsSegment)
++    }
++    @Test fun reliableSpeedAndPauseCreateSeparateSegments() {
++        val f = seeded()
++        assertTrue(f.accept(s(8.0,9,speed=1.4f,error=.2f)).moving)
++        f.pause()
++        val resumed = f.accept(s(58.0,19,speed=5f,error=.4f))
++        assertTrue(resumed.startsSegment)
++        assertTrue(resumed.moving)
++        assertTrue(f.accept(s(58.0,19)).points.isEmpty())
++    }
++    @Test fun uncertainSpeedDoesNotConfirmSingleJump() {
++        val f = seeded()
++        assertTrue(f.accept(s(30.0,9,speed=1f,error=2f)).points.isEmpty())
++    }
++    @Test fun unknownSpeedJumpDuringMotionIsNotImmediatelyAccepted() {
++        val f = seeded()
++        assertTrue(f.accept(s(8.0,9,speed=1.4f,error=.2f)).moving)
++        assertTrue(f.accept(s(85.0,12)).points.isEmpty())
++    }
++    @Test fun noFixAndMotionSensorFallbackHaveBoundedDeadlines() {
++        val state = RecordingPowerState()
++        state.start(0); assertFalse(state.due(59_999)); assertTrue(state.due(60_000))
++        state.rest(60_000); assertTrue(state.standby); assertTrue(state.due(150_000))
++        state.start(150_000,probe=true); assertFalse(state.standby); assertTrue(state.due(175_000))
++        state.rest(175_000,motionSensorArmed=true); assertTrue(state.due(355_000))
++        state.start(180_000); state.moving(200_000); assertTrue(state.due(260_000))
++    }
++}
+diff --git a/scripts/verify-play-release-policy.py b/scripts/verify-play-release-policy.py
+index 0b25ec5..a362aa2 100644
+--- a/scripts/verify-play-release-policy.py
++++ b/scripts/verify-play-release-policy.py
+@@ -57,8 +57,8 @@ assert restore.index("FirebaseBackupManager.setEnabled(this, false)") < restore.
+ 
+ 
+ assert 'collection("exploration_backups").document(user.uid).collection("chunks")' in manager
+-assert 'versionCode = 112' in gradle
+-assert 'versionName = "0.10.59"' in gradle
++assert 'versionCode = 113' in gradle
++assert 'versionName = "0.10.60"' in gradle
+ assert 'isMinifyEnabled = true' in gradle
+ assert 'isShrinkResources = true' in gradle
+ assert 'proguard-android-optimize.txt' in gradle
+diff --git a/scripts/verify-v1060-stability.py b/scripts/verify-v1060-stability.py
+new file mode 100644
+index 0000000..76e18c9
+--- /dev/null
++++ b/scripts/verify-v1060-stability.py
+@@ -0,0 +1,21 @@
++from pathlib import Path
++root=Path('app/src/main')
++src=root/'java/com/earthunlock/app'
++s=(src/'LocationTrackingService.kt').read_text()
++f=(src/'PreciseMovementFilter.kt').read_text()
++t=(src/'TimelineActivity.kt').read_text()
++m=(src/'MainActivity.kt').read_text()
++assert 'PRIORITY_BALANCED_POWER_ACCURACY' in s and 'setDurationMillis(90_000L)' in s
++assert 'TYPE_SIGNIFICANT_MOTION' in s and 'cancelTriggerSensor' in s
++assert 'handler.removeCallbacks(powerCheck)' in s and 'requestGeneration++' in s
++assert 'setSilent(true).setOnlyAlertOnce(true).setShowWhen(false)' in s
++assert 'startForeground(41' in s and '.notify(41,' in s
++assert 'movementFilter.pause()' in s and 'movementFilter.accept(sample)' in s
++assert s.index('if (power.standby)') < s.index('movementFilter.accept(sample)')
++assert 'store.recordAndReveal(point, 12.0)' in s
++assert 'trustedSpeed' in f and 'coherent' in f and 'needsSegment' in f
++assert 'root.addOnLayoutChangeListener' in t and 'routeZoom' in t and 'scroll.fitMap' in t
++assert 'android.widget.Switch(this)' in m and 'confirmCloudBackupOptIn' in m
++assert 'backup_scope_short_map' in m and 'backup_scope_full' in m
++assert 'ACTIVITY_RECOGNITION' not in (root/'AndroidManifest.xml').read_text()
++print('PASS: bounded precise location, optional motion sensor, filtered persistence, single quiet notification, live resize and consent-gated backup UI')

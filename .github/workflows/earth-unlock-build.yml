@@ -2,7 +2,7 @@ name: MY EARTH Android Build
 
 on:
   push:
-    branches: [my-earth-v1059-timeline-backup]
+    branches: [my-earth-v1060-motion-stability]
     paths:
       - 'EarthExplorerAndroid_MVP_v0.7.4_Source.zip'
       - '.github/workflows/earth-unlock-build.yml'
@@ -15,7 +15,7 @@ permissions:
   contents: read
   actions: read
 
-# MY EARTH release pipeline: source ZIP + ordered patches; release candidate v0.10.59
+# MY EARTH release pipeline: source ZIP + ordered patches; release candidate v0.10.60
 jobs:
   firebase-rules:
     runs-on: ubuntu-latest
@@ -253,6 +253,11 @@ jobs:
         run: python patches/apply_v1058_brand_menus.py source
       - name: Apply v0.10.59 unified opt-in timeline backup
         run: python patches/apply_v1059_timeline_backup.py source
+      - name: Apply v0.10.60 movement and fold stability
+        run: python patches/apply_v1060_motion_stability.py source
+      - name: Verify motion, notification and adaptive layout safeguards
+        working-directory: source
+        run: python scripts/verify-v1060-stability.py
       - name: Verify branded UI and existing consent safeguards
         working-directory: source
         run: python scripts/verify-brand-ui.py
@@ -275,8 +280,8 @@ jobs:
           grep -F 'applicationId = "com.earthunlock.app"' "$GRADLE"
           grep -F 'compileSdk = 36' "$GRADLE"
           grep -F 'targetSdk = 36' "$GRADLE"
-          grep -F 'versionCode = 112' "$GRADLE"
-          grep -F 'versionName = "0.10.59"' "$GRADLE"
+          grep -F 'versionCode = 113' "$GRADLE"
+          grep -F 'versionName = "0.10.60"' "$GRADLE"
           grep -F 'android:foregroundServiceType="location"' "$MANIFEST"
           grep -F 'android:usesCleartextTraffic="false"' "$MANIFEST"
           grep -F 'android.permission.ACCESS_BACKGROUND_LOCATION' "$MANIFEST"
@@ -386,10 +391,17 @@ jobs:
           run-id: 46458646681
           github-token: ${{ github.token }}
           path: previous-1058
+      - name: Download exact signed 0.10.59 APK for compatibility regression
+        uses: actions/download-artifact@v4
+        with:
+          name: MY-EARTH-signed-APK
+          run-id: 46462500084
+          github-token: ${{ github.token }}
+          path: previous-1059
       - name: Stage exact signed candidate APK
         run: |
-          mkdir -p candidate-1059
-          cp source/app/build/outputs/apk/release/app-release.apk candidate-1059/app-release.apk
+          mkdir -p candidate-1060
+          cp source/app/build/outputs/apk/release/app-release.apk candidate-1060/app-release.apk
       - name: Compile isolated Android platform-only regression harness
         env:
           ANDROID_SIGNING_BUNDLE: ${{ secrets.ANDROID_SIGNING_BUNDLE }}
@@ -417,16 +429,17 @@ jobs:
               subprocess.run([os.environ['BT']+'/apksigner','sign','--ks',str(key),'--ks-key-alias',values['keyAlias'],'--ks-pass','env:HARNESS_STORE_PW','--key-pass','env:HARNESS_KEY_PW','--out','platform-test.apk','aligned-harness.apk'],env=env,check=True)
           PY
           "$BT/apksigner" verify platform-test.apk
-          "$BT/apksigner" verify candidate-1059/app-release.apk
+          "$BT/apksigner" verify candidate-1060/app-release.apk
           "$BT/apksigner" verify previous-1053/app-release.apk
           "$BT/apksigner" verify previous-1054/app-release.apk
           "$BT/apksigner" verify previous-1055/app-release.apk
           "$BT/apksigner" verify previous-1056/app-release.apk
           "$BT/apksigner" verify previous-1057/app-release.apk
           "$BT/apksigner" verify previous-1058/app-release.apk
+          "$BT/apksigner" verify previous-1059/app-release.apk
           echo 'Isolated platform harness compiled and signed'
       - name: Android 16 signed update, adaptive timeline and existing regression
-        timeout-minutes: 35
+        timeout-minutes: 40
         run: bash patches/platform-harness/smoke.sh
       - name: Capture first-run UI test screenshot
         if: always()
@@ -434,8 +447,8 @@ jobs:
         with:
           name: MY-EARTH-onboarding-test
           path: |
-            onboarding-1059.png
-            onboarding-1059-ja.png
+            onboarding-1060.png
+            onboarding-1060-ja.png
           if-no-files-found: warn
           retention-days: 30
       - name: Capture timeline UI test screenshot
@@ -444,22 +457,22 @@ jobs:
         with:
           name: MY-EARTH-timeline-test
           path: |
-            timeline-1059.png
-            timeline-1059-ko.png
-            timeline-1059-ja.png
-            settings-1059-ja.png
-            account-1059-ja.png
-            dashboard-1059.png
-            dashboard-1059-wide.png
-            timeline-1059-wide.png
-            timeline-1059-wide-six-weeks.png
-            account-1059-en.png
-            menu-1059-en.png
-            menu-1059-ko.png
-            language-1059-en.png
-            location-1059-en.png
-            resume-1059-en.png
-            account-1059-ko.png
-            language-1059-ko.png
+            timeline-1060.png
+            timeline-1060-ko.png
+            timeline-1060-ja.png
+            settings-1060-ja.png
+            account-1060-ja.png
+            dashboard-1060.png
+            dashboard-1060-wide.png
+            timeline-1060-wide.png
+            timeline-1060-wide-six-weeks.png
+            account-1060-en.png
+            menu-1060-en.png
+            menu-1060-ko.png
+            language-1060-en.png
+            location-1060-en.png
+            resume-1060-en.png
+            account-1060-ko.png
+            language-1060-ko.png
           if-no-files-found: warn
           retention-days: 30

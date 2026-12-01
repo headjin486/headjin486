@@ -127,7 +127,8 @@ test -s previous-1055/app-release.apk
 test -s previous-1056/app-release.apk
 test -s previous-1057/app-release.apk
 test -s previous-1058/app-release.apk
-test -s candidate-1059/app-release.apk
+test -s previous-1059/app-release.apk
+test -s candidate-1060/app-release.apk
 test -s platform-test.apk
 adb install previous-1053/app-release.apk
 launch_check old-1053
@@ -161,7 +162,10 @@ run_platform_test verifyPolish
 adb install -r previous-1058/app-release.apk
 launch_check upgrade-1058-baseline
 run_platform_test verifyPolish
-adb install -r candidate-1059/app-release.apk
+adb install -r previous-1059/app-release.apk
+launch_check upgrade-1059-baseline
+run_platform_test verifyPolish
+adb install -r candidate-1060/app-release.apk
 sleep 6
 if adb shell dumpsys activity services "$PKG" | grep -F 'isForeground=true'; then
   echo 'FAIL: stopped recording restarted on package replacement'; exit 1
@@ -187,23 +191,26 @@ record=one('text','Start recording')
 assert timeline[0]>area[0] and record[0]==timeline[0] and record[1]>=timeline[3], 'Expected stacked right-side controls'
 assert not any(n.get('content-desc')=='Account and backup' for n in nodes), 'Duplicate account entry on main screen'
 XMLPY
-adb exec-out screencap -p > dashboard-1059.png
+adb exec-out screencap -p > dashboard-1060.png
 ui_find content-desc "App menu" tap
 ui_find text "My profile" check
 ui_find text "Account and backup" check
 ui_find text "Location and recording" check
 ui_find text "Language" check
 ui_find text "Privacy policy" check
-ui_find text "App version 0.10.59" check
-adb exec-out screencap -p > menu-1059-en.png
+ui_find text "App version 0.10.60" check
+adb exec-out screencap -p > menu-1060-en.png
 ui_find text "Account and backup" tap
 ui_find text "Google account" check
 ui_find text "Cloud backup" check
 ui_find text "Connect Google account" check
 ui_find text "Cloud backup: OFF" check
 ui_find text "Google account: not connected" check
+ui_find text "Backup scope · Map only" check
+adb exec-out screencap -p > account-1060-en.png
+ui_find text "Backup scope · Map only" tap
 ui_find text "Footsteps are not currently synchronized" check
-adb exec-out screencap -p > account-1059-en.png
+ui_find text "Close" tap
 ui_find text "Manage account" tap
 ui_find text "Delete account and cloud data" check
 adb shell input keyevent 4
@@ -230,7 +237,7 @@ ui_find text "Newly revealed area" check
 ui_find content-desc "OpenStreetMap contributors" check
 ui_find content-desc "Zoom in" check
 ui_find content-desc "Zoom out" check
-adb exec-out screencap -p > timeline-1059.png
+adb exec-out screencap -p > timeline-1060.png
 ui_find content-desc "Zoom in" tap
 ui_find content-desc "Zoom out" tap
 ui_find content-desc "About timeline records" tap
@@ -243,21 +250,33 @@ ui_find text "Monthly total" check
 adb shell input keyevent 4
 sleep 2
 ui_find text SmokeTest check
-# Unfolded portrait viewport: 720 x 776 dp, no side-by-side timeline layout.
+# Unfold while timeline is already visible, not only after navigating from dashboard.
+ui_find content-desc "My footsteps" tap
+ui_find text "Monthly total" check
 adb shell wm size 1440x1552
 adb shell wm density 320
 sleep 4
-ui_find content-desc "My footsteps" tap
 ui_find text "Monthly total" check
 ui_find text "Newly revealed area" check
 ui_find content-desc "OpenStreetMap contributors" check
-adb exec-out screencap -p > timeline-1059-wide.png
+adb exec-out screencap -p > timeline-1060-wide.png
 python3 - <<'XMLPY'
 import xml.etree.ElementTree as ET
 root=ET.parse('/tmp/my-earth-smoke.xml')
 scrolls=[n for n in root.iter('node') if n.get('class')=='android.widget.ScrollView']
 assert scrolls and all(n.get('scrollable')=='false' for n in scrolls), 'Unfolded vertical timeline still scrolls'
 XMLPY
+# Return to folded dimensions without leaving timeline, then test direct unfolded entry.
+adb shell wm size reset
+adb shell wm density reset
+sleep 4
+ui_find text "Monthly total" check
+adb shell input keyevent 4
+adb shell wm size 1440x1552
+adb shell wm density 320
+sleep 4
+ui_find content-desc "My footsteps" tap
+ui_find text "Monthly total" check
 # Use a real six-week calendar month; check the bottom metrics without swiping.
 steps=$(python3 - <<'CALPY'
 import calendar,datetime
@@ -278,9 +297,9 @@ root=ET.parse('/tmp/my-earth-smoke.xml')
 scrolls=[n for n in root.iter('node') if n.get('class')=='android.widget.ScrollView']
 assert scrolls and all(n.get('scrollable')=='false' for n in scrolls), 'Six-week unfolded timeline still scrolls'
 XMLPY
-adb exec-out screencap -p > timeline-1059-wide-six-weeks.png
+adb exec-out screencap -p > timeline-1060-wide-six-weeks.png
 adb shell input keyevent 4
-adb exec-out screencap -p > dashboard-1059-wide.png
+adb exec-out screencap -p > dashboard-1060-wide.png
 adb shell wm size reset
 adb shell wm density reset
 sleep 4
@@ -294,30 +313,30 @@ import xml.etree.ElementTree as ET
 root=ET.parse('/tmp/my-earth-smoke.xml')
 assert any(n.get('text')=='English' and n.get('selected')=='true' for n in root.iter('node')), 'Selected language not exposed'
 XMLPY
-adb exec-out screencap -p > language-1059-en.png
+adb exec-out screencap -p > language-1060-en.png
 ui_find text "日本語" tap
 sleep 3
 ui_find text "記録開始" check
 ui_find content-desc "アプリメニュー" tap
 ui_find text "マイプロフィール" check
-ui_find text "アプリバージョン 0.10.59" check
-adb exec-out screencap -p > settings-1059-ja.png
+ui_find text "アプリバージョン 0.10.60" check
+adb exec-out screencap -p > settings-1060-ja.png
 ui_find text "アカウントとバックアップ" tap
 ui_find text "クラウドバックアップ：オフ" check
 ui_find text "既存の Google アカウントから復元" check
-adb exec-out screencap -p > account-1059-ja.png
+adb exec-out screencap -p > account-1060-ja.png
 adb shell input keyevent 4
 ui_find content-desc "私の足あと" tap
 ui_find text "月間合計" check
 ui_find content-desc "OpenStreetMap contributors" check
-adb exec-out screencap -p > timeline-1059-ja.png
+adb exec-out screencap -p > timeline-1060-ja.png
 ui_find content-desc "記録について" tap
 ui_find text "端末内の記録" check
 adb shell input keyevent 4
 adb shell input keyevent 4
 ui_find content-desc "アプリメニュー" tap
 ui_find text "プライバシーポリシー" tap
-ui_find text "MY EARTH プライバシーポリシー（0.10.59）" check
+ui_find text "MY EARTH プライバシーポリシー（0.10.60）" check
 adb shell input keyevent 4
 ui_find content-desc "アプリメニュー" tap
 ui_find text "言語設定" tap
@@ -327,23 +346,23 @@ ui_find content-desc "나의 발자취" tap
 ui_find text "월간 누적" check
 ui_find text "신규 공개 면적" check
 ui_find content-desc "OpenStreetMap contributors" check
-adb exec-out screencap -p > timeline-1059-ko.png
+adb exec-out screencap -p > timeline-1060-ko.png
 ui_find content-desc "기록 기준 안내" tap
 ui_find text "해당 수치를 확인할 수 없다는 뜻" check
 adb shell input keyevent 4
 adb shell input keyevent 4
 ui_find content-desc "앱 메뉴" tap
 ui_find text "계정 및 백업" check
-adb exec-out screencap -p > menu-1059-ko.png
+adb exec-out screencap -p > menu-1060-ko.png
 ui_find text "계정 및 백업" tap
 ui_find text "Google 계정" check
 ui_find text "클라우드 백업" check
-adb exec-out screencap -p > account-1059-ko.png
+adb exec-out screencap -p > account-1060-ko.png
 adb shell input keyevent 4
 ui_find content-desc "앱 메뉴" tap
 ui_find text "언어 설정" tap
 ui_find text "한국어" check
-adb exec-out screencap -p > language-1059-ko.png
+adb exec-out screencap -p > language-1060-ko.png
 ui_find text "English" tap
 sleep 3
 run_platform_test verifyPolish
@@ -374,10 +393,10 @@ ui_find content-desc "App menu" tap
 ui_find text "Location and recording" tap
 ui_find text "Precise location allowed" check
 ui_find text "Resume recording after reboot or update" check
-adb exec-out screencap -p > location-1059-en.png
+adb exec-out screencap -p > location-1060-en.png
 ui_find text "Configure auto-resume" tap
 ui_find text "Status: enabled." check
-adb exec-out screencap -p > resume-1059-en.png
+adb exec-out screencap -p > resume-1060-en.png
 ui_find text "Open settings" tap
 ui_find text "In app info" check
 adb shell input keyevent 4
@@ -390,6 +409,13 @@ sleep 7
 adb emu geo fix 128.3601 36.1401
 sleep 7
 check_running recording-1052
+# Stationary recording must release the continuous precise request.
+adb shell input keyevent 3
+sleep 70
+adb logcat -d -s MyEarthTracking:I | grep -F 'mode=standby'
+foreground_running_later=$(adb shell dumpsys activity services "$PKG")
+grep -F 'isForeground=true' <<< "$foreground_running_later"
+echo 'PASS: stationary tracking entered standby without ending recording'
 
 foreground_running() {
   adb shell dumpsys activity services "$PKG" | grep -F 'isForeground=true' >/dev/null
@@ -415,7 +441,7 @@ for n in $(seq 1 30); do
 done
 foreground_running
 echo 'PASS: enabled prior recording restarted automatically after real reboot without opening app'
-for n in $(seq 1 4); do
+for n in $(seq 1 9); do
   adb emu geo fix 128.3606 36.1406
   sleep 5
 done
@@ -447,7 +473,7 @@ new_user() {
   ui_find text "Open my map" check
 }
 adb uninstall "$PKG"
-adb install candidate-1059/app-release.apk
+adb install candidate-1060/app-release.apk
 launch_check fresh-1053
 new_user
 ui_find text "0 of 4 ready" check
@@ -499,7 +525,7 @@ sleep 2
 adb shell input keyevent 3
 adb shell am start -W -n "$ACT"
 ui_find text "2 of 4 ready" check
-adb exec-out screencap -p > onboarding-1059.png
+adb exec-out screencap -p > onboarding-1060.png
 ui_find text "Open my map" tap
 ui_find text "Start recording" check
 if foreground_running; then echo "FAIL: setup started recording"; exit 1; fi
@@ -524,7 +550,7 @@ adb shell input text NewUser
 ui_find text "保存" tap
 ui_find text "世界をあなただけの地図に。" check
 ui_find text "オンを推奨" check
-adb exec-out screencap -p > onboarding-1059-ja.png
+adb exec-out screencap -p > onboarding-1060-ja.png
 ui_find content-desc "位置情報の権限 · 設定" tap
 ui_find text "同意して位置情報を許可" tap
 # System permission UI follows emulator language, not the app preference.
@@ -561,18 +587,18 @@ adb emu geo fix 128.4701 36.2501
 sleep 7
 foreground_running
 adb shell input keyevent 3
-adb install -r candidate-1059/app-release.apk
+adb install -r candidate-1060/app-release.apk
 for n in $(seq 1 30); do
   if foreground_running; then break; fi
   sleep 2
 done
 foreground_running
 echo 'PASS: active recording resumed after real package replacement without opening app'
-for n in $(seq 1 4); do adb emu geo fix 128.4706 36.2506; sleep 5; done
+for n in $(seq 1 9); do adb emu geo fix 128.4706 36.2506; sleep 5; done
 adb shell am start -W -n "$ACT"
 ui_find text "Stop recording" tap
 ui_find text "Start recording" check
 adb install platform-test.apk
 run_platform_test verifyUpdateFix
 adb uninstall com.earthunlock.releaseharness
-echo "All 0.10.59 upgrade, localization, storage, reboot, update, layout, onboarding and permission checks passed."
+echo "All 0.10.60 upgrade, localization, storage, reboot, update, layout, onboarding and permission checks passed."
