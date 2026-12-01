@@ -2,7 +2,7 @@ name: MY EARTH Android Build
 
 on:
   push:
-    branches: [my-earth-v1063-quiet-zoom]
+    branches: [my-earth-v1064-operations]
     paths:
       - 'EarthExplorerAndroid_MVP_v0.7.4_Source.zip'
       - '.github/workflows/earth-unlock-build.yml'
@@ -15,7 +15,7 @@ permissions:
   contents: read
   actions: read
 
-# MY EARTH release pipeline: source ZIP + ordered patches; release candidate v0.10.63
+# MY EARTH release pipeline: source ZIP + ordered patches; release candidate v0.10.64
 jobs:
   firebase-rules:
     runs-on: ubuntu-latest
@@ -262,6 +262,8 @@ jobs:
         run: patch -p1 --batch --forward --fuzz=0 < ../patches/v1062-auto-backup.diff
       - name: Apply v0.10.63 quiet recording notification and unified map zoom
         run: python patches/apply_v1063_quiet_zoom.py source
+      - name: Apply v0.10.64 map and backup operations improvements
+        run: python patches/apply_v1064_operations.py source
       - name: Verify continuity and motion, notification and adaptive layout safeguards
         working-directory: source
         run: |
@@ -290,8 +292,8 @@ jobs:
           grep -F 'applicationId = "com.earthunlock.app"' "$GRADLE"
           grep -F 'compileSdk = 36' "$GRADLE"
           grep -F 'targetSdk = 36' "$GRADLE"
-          grep -F 'versionCode = 116' "$GRADLE"
-          grep -F 'versionName = "0.10.63"' "$GRADLE"
+          grep -F 'versionCode = 117' "$GRADLE"
+          grep -F 'versionName = "0.10.64"' "$GRADLE"
           grep -F 'android:foregroundServiceType="location"' "$MANIFEST"
           grep -F 'android:usesCleartextTraffic="false"' "$MANIFEST"
           grep -F 'android.permission.ACCESS_BACKGROUND_LOCATION' "$MANIFEST"
@@ -312,6 +314,17 @@ jobs:
       - name: Run unit tests and build signed optimized release APK
         working-directory: source
         run: gradle --no-daemon :app:testDebugUnitTest :app:assembleRelease :app:bundleRelease
+      - name: Verify full offline Apache licence is bundled in both release packages
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          license = Path('patches/apache-2.0.txt').read_bytes()
+          for file in ['source/app/build/outputs/apk/release/app-release.apk','source/app/build/outputs/bundle/release/app-release.aab']:
+              with ZipFile(file) as z:
+                  assert any(z.read(n)==license for n in z.namelist() if z.getinfo(n).file_size==len(license)), file
+                  print('PASS: complete Apache licence packaged:',file)
+          PY
       - name: Verify signed release APK
         working-directory: source
         run: |
@@ -368,8 +381,8 @@ jobs:
           path: previous-1062
       - name: Stage exact signed candidate APK
         run: |
-          mkdir -p candidate-1063
-          cp source/app/build/outputs/apk/release/app-release.apk candidate-1063/app-release.apk
+          mkdir -p candidate-1064
+          cp source/app/build/outputs/apk/release/app-release.apk candidate-1064/app-release.apk
       - name: Compile isolated Android platform-only regression harness
         env:
           ANDROID_SIGNING_BUNDLE: ${{ secrets.ANDROID_SIGNING_BUNDLE }}
@@ -397,7 +410,7 @@ jobs:
               subprocess.run([os.environ['BT']+'/apksigner','sign','--ks',str(key),'--ks-key-alias',values['keyAlias'],'--ks-pass','env:HARNESS_STORE_PW','--key-pass','env:HARNESS_KEY_PW','--out','platform-test.apk','aligned-harness.apk'],env=env,check=True)
           PY
           "$BT/apksigner" verify platform-test.apk
-          "$BT/apksigner" verify candidate-1063/app-release.apk
+          "$BT/apksigner" verify candidate-1064/app-release.apk
           "$BT/apksigner" verify previous-1062/app-release.apk
           echo 'Isolated platform harness compiled and signed'
       - name: Android 16 direct upgrade, adaptive zoom and notification identity
@@ -407,11 +420,12 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MY-EARTH-1063-ui-test
+          name: MY-EARTH-1064-ui-test
           path: |
-            dashboard-1063-zoom.png
-            dashboard-1063-wide-zoom.png
-            timeline-1063-zoom.png
-            notification-1063.png
+            dashboard-1064-zoom.png
+            dashboard-1064-wide-zoom.png
+            timeline-1064-zoom.png
+            notification-1064.png
+            license-1064.png
           if-no-files-found: warn
           retention-days: 30
