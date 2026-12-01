@@ -1,0 +1,530 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index fe7c48a..ef76d19 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -24,8 +24,8 @@ android {
+         applicationId = "com.earthunlock.app"
+         minSdk = 26
+         targetSdk = 36
+-        versionCode = 113
+-        versionName = "0.10.60"
++        versionCode = 114
++        versionName = "0.10.61"
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+     testBuildType = "release"
+diff --git a/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt b/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt
+index fad0e3b..0789f0e 100644
+--- a/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt
++++ b/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt
+@@ -61,6 +61,7 @@ class LocationTrackingService : Service() {
+     private var sensors: SensorManager? = null
+     private var significantMotion: Sensor? = null
+     private var lowPowerBaseline: android.location.Location? = null
++    private var lastPreciseFix: android.location.Location? = null
+     private var lastDeliveredNanos = 0L
+     private val motionListener = object : TriggerEventListener() {
+         override fun onTrigger(event: TriggerEvent?) {
+@@ -129,13 +130,18 @@ class LocationTrackingService : Service() {
+             if (loc.hasAccuracy() && loc.accuracy <= 100f &&
+                 loc.latitude in -90.0..90.0 && loc.longitude in -180.0..180.0) {
+                 val old = lowPowerBaseline
+-                if (old == null) lowPowerBaseline = android.location.Location(loc)
+-                else if (old.distanceTo(loc) > maxOf(25f, old.accuracy + loc.accuracy)) beginPrecision(probe = false)
++                val speedHint = loc.hasSpeed() && loc.hasSpeedAccuracy() &&
++                    loc.speed.isFinite() && loc.speedAccuracyMetersPerSecond.isFinite() &&
++                    loc.speed-loc.speedAccuracyMetersPerSecond >= 1f
++                if (speedHint || (old != null && old.distanceTo(loc) >
++                        maxOf(20f, 0.65f*(old.accuracy + loc.accuracy)))) beginPrecision(probe = false)
++                else if (old == null) lowPowerBaseline = android.location.Location(loc)
+             }
+             checkPowerDeadline()
+             return
+         }
+         if (loc.hasAccuracy() && TrackMath.isValidFix(loc.latitude,loc.longitude,loc.accuracy,loc.time)) {
++            lastPreciseFix = android.location.Location(loc)
+             val sample = PreciseMovementFilter.Sample(
+                 TrackPoint(loc.latitude,loc.longitude,loc.accuracy,loc.time),
+                 if (loc.hasSpeed()) loc.speed else null,
+@@ -143,7 +149,13 @@ class LocationTrackingService : Service() {
+                 if (loc.hasBearing()) loc.bearing else null
+             )
+             val result = movementFilter.accept(sample)
+-            if (result.moving) { power.moving(now()); schedulePowerCheck() }
++            if (result.moving) {
++                if (power.moving(now())) {
++                    android.util.Log.i("MyEarthTracking","mode=precise")
++                    requestLocationMode()
++                }
++                schedulePowerCheck()
++            }
+             if (result.points.isNotEmpty()) persist(result)
+         }
+         // Even poor or missing precise fixes cannot keep GPS running indefinitely.
+@@ -165,10 +177,13 @@ class LocationTrackingService : Service() {
+                         (previous != null && point.time-previous.time > 120_000)
+                     if (!split && previous != null && previous.distanceTo(loc) < 3f) continue
+                     try {
+-                        if (split) store.recordAndRevealNewSegment(point, 12.0)
++                        val departure = index == 0 && result.departureAnchor
++                        if (departure) store.recordDepartureAnchor(point)
++                        else if (split) store.recordAndRevealNewSegment(point, 12.0)
+                         else store.recordAndReveal(point, 12.0)
+                         newSegment = false
+                         lastSaved = loc
++                        if (departure) continue
+                         val bearing = when {
+                             sample.bearing?.isFinite() == true && (sample.speed ?: 0f) >= 0.8f -> sample.bearing ?: Float.NaN
+                             !split && previous != null && previous.distanceTo(loc) >= 3f -> previous.bearingTo(loc)
+@@ -213,9 +228,11 @@ class LocationTrackingService : Service() {
+     private fun checkPowerDeadline() {
+         if (stopping.get() || !isRunning) return
+         if (power.due(now())) {
+-            if (power.standby) beginPrecision(probe = true) else enterStandby()
++            if (power.standby) beginPrecision(probe = true)
++            else if (power.canHold(now())) beginHold()
++            else enterStandby()
+         } else if (!power.standby && now() >= precisionRenewAt) {
+-            requestLocationMode(fast = true)
++            requestLocationMode()
+             schedulePowerCheck()
+         }
+     }
+@@ -233,7 +250,14 @@ class LocationTrackingService : Service() {
+         significantMotion?.let { sensors?.cancelTriggerSensor(motionListener,it) }
+         power.start(now(),probe)
+         updateMode(false)
+-        requestLocationMode(fast = true)
++        requestLocationMode()
++        schedulePowerCheck()
++    }
++
++    private fun beginHold() {
++        power.beginHold()
++        android.util.Log.i("MyEarthTracking","mode=hold")
++        requestLocationMode()
+         schedulePowerCheck()
+     }
+ 
+@@ -242,18 +266,22 @@ class LocationTrackingService : Service() {
+         movementFilter.pause()
+         val armed = significantMotion?.let { sensors?.requestTriggerSensor(motionListener,it) } == true
+         power.rest(now(),armed)
+-        lowPowerBaseline = null
++        lowPowerBaseline = lastPreciseFix?.takeIf {
++            SystemClock.elapsedRealtimeNanos()-it.elapsedRealtimeNanos in 0L..30_000_000_000L
++        }
+         updateMode(true)
+-        requestLocationMode(fast = false)
++        requestLocationMode()
+         // The sensor is optional hardware; balanced location and a bounded
+         // periodic precise probe remain the fallback. No new permission or lock.
+         schedulePowerCheck()
+     }
+ 
+-    private fun requestLocationMode(fast: Boolean) {
++    private fun requestLocationMode() {
+         if (stopping.get()) return
++        val precise = !power.standby
++        val fast = precise && !power.hold
+         val generation = ++requestGeneration
+-        precisionRenewAt = if (fast) now()+80_000L else Long.MAX_VALUE
++        precisionRenewAt = if (precise) now()+80_000L else Long.MAX_VALUE
+         currentFix?.cancel(); currentFix = null
+         try { callback?.let { fused.removeLocationUpdates(it) } } catch (_: SecurityException) { failTracking(); return }
+         val next = object : LocationCallback() {
+@@ -262,13 +290,15 @@ class LocationTrackingService : Service() {
+             }
+         }
+         callback = next
+-        val priority = if (fast) Priority.PRIORITY_HIGH_ACCURACY else Priority.PRIORITY_BALANCED_POWER_ACCURACY
+-        val request = LocationRequest.Builder(priority,if (fast) 3_000L else 30_000L)
+-            .setMinUpdateIntervalMillis(if (fast) 1_500L else 20_000L)
++        val priority = if (precise) Priority.PRIORITY_HIGH_ACCURACY else Priority.PRIORITY_BALANCED_POWER_ACCURACY
++        val interval = when { fast -> 3_000L; precise -> 7_000L; else -> 15_000L }
++        val minInterval = when { fast -> 1_500L; precise -> 6_000L; else -> 10_000L }
++        val request = LocationRequest.Builder(priority,interval)
++            .setMinUpdateIntervalMillis(minInterval)
+             .setMinUpdateDistanceMeters(0f)
+             .setMaxUpdateDelayMillis(0L)
+             .setMaxUpdateAgeMillis(0L)
+-            .apply { if (fast) setDurationMillis(90_000L) }
++            .apply { if (precise) setDurationMillis(90_000L) }
+             .build()
+         try {
+             // Unlike the previous code, the first subscription need not wait
+diff --git a/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt b/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt
+index 648d542..b9ca370 100644
+--- a/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt
++++ b/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt
+@@ -9,15 +9,20 @@ import kotlin.math.max
+  */
+ internal class PreciseMovementFilter {
+     data class Sample(val point: TrackPoint, val speed: Float? = null, val speedAccuracy: Float? = null, val bearing: Float? = null)
+-    data class Result(val points: List<Sample> = emptyList(), val moving: Boolean = false, val startsSegment: Boolean = false)
++    data class Result(val points: List<Sample> = emptyList(), val moving: Boolean = false, val startsSegment: Boolean = false, val departureAnchor: Boolean = false)
+     private var anchor: Sample? = null
+     private var candidate: Sample? = null
++    private var initialPrevious: Sample? = null
++    // Only an observed accurate fix close to the last committed point; never a fabricated timestamp.
++    private var stationary: Sample? = null
+     private var lastSeen = 0L
+     private var movingUntil = 0L
+     private var needsSegment = true
+ 
+     fun pause() {
+         candidate = null
++        initialPrevious = null
++        stationary = null
+         movingUntil = 0
+         needsSegment = true
+     }
+@@ -29,20 +34,39 @@ internal class PreciseMovementFilter {
+         val a = anchor
+         if (a == null) {
+             val first = candidate
++            val earlier = initialPrevious
++            initialPrevious = first
+             candidate = sample
+-            if (first == null || p.time - first.point.time > 30_000) return Result()
+-            val gap = distance(first.point,p)
+-            val moving = trustedSpeed(sample) && plausible(first,sample) && gap >= 3.0
+-            // A first stable location is allowed, but two unrelated fixes are not a route.
+-            if (!moving && gap > max(15.0, (first.point.accuracy+p.accuracy).toDouble())) return Result()
+-            anchor = sample; candidate = null; needsSegment = false
++            if (first == null || p.time - first.point.time !in 1L..30_000L) {
++                initialPrevious = null
++                return Result()
++            }
++            val step = distance(first.point,p)
++            val trustedMoving = trustedSpeed(sample) && plausible(first,sample) && step >= 3.0
++            // Without trustworthy speed, retain the first two fixes until coherent
++            // progressive movement is shown by a third. Never create a path from a single jump.
++            val coherentStart = earlier != null && plausible(earlier,first) && plausible(first,sample) &&
++                coherent(earlier,first,sample)
++            val stable = step <= 5.0 && !trustedSpeed(first) && !trustedSpeed(sample)
++            if (!trustedMoving && !coherentStart && !stable) return Result()
++            val accepted = when {
++                coherentStart -> listOf(checkNotNull(earlier),first,sample)
++                trustedMoving -> listOf(first,sample)
++                else -> listOf(sample)
++            }
++            val moving = trustedMoving || coherentStart
++            anchor = sample; candidate = null; initialPrevious = null; needsSegment = false
++            stationary = if (moving) null else sample
+             if (moving) movingUntil = p.time + 12_000
+-            return Result(if (moving) listOf(first,sample) else listOf(sample), moving, true)
++            return Result(accepted,moving,true)
+         }
+         val dt = p.time - a.point.time
+         val delta = distance(a.point,p)
+         if (delta < 3.0) {
+             candidate = null
++            // Keep a real recent parking fix only in memory. Do not count jitter,
++            // persist a stream of repeated fixes, or reveal additional fog while still.
++            if (!trustedSpeed(sample)) stationary = sample
+             return Result()
+         }
+         // An observed jump can start a new segment only after fresh corroboration.
+@@ -56,25 +80,42 @@ internal class PreciseMovementFilter {
+             val buffered = candidate?.takeIf { it.point.time > a.point.time && plausible(it,sample) &&
+                 distance(it.point,p) >= 3.0 && (split || plausible(a,it)) }
+             val points = if (buffered != null) listOf(buffered,sample) else listOf(sample)
+-            anchor = sample; candidate = null; needsSegment = false
+             if (strongSpeed) movingUntil = p.time + 12_000
+-            return Result(points,true,split)
++            return commitMovement(points,split)
+         }
+         val b = candidate
+         if (b != null && p.time-b.point.time in 1L..30_000L && distance(b.point,p) < 3.0) return Result()
+         candidate = sample
+         if (b == null || p.time - b.point.time !in 1L..30_000L || !plausible(b,sample)) return Result()
++        if (!coherent(a,b,sample) || (!gap && !plausible(a,b))) return Result()
++        movingUntil = p.time + 12_000
++        return commitMovement(listOf(b,sample),gap)
++    }
++
++    private fun coherent(a: Sample,b: Sample,c: Sample): Boolean {
+         val firstDistance = distance(a.point,b.point)
+-        val step = distance(b.point,p)
+-        // Require progressive displacement beyond both accuracy estimates. A
+-        // stationary excursion followed by a return or repeat is not confirmed.
+-        val uncertainty = max(8.0,(a.point.accuracy+p.accuracy).toDouble())
+-        val coherent = firstDistance >= 3.0 && step >= 3.0 && delta >= uncertainty &&
++        val step = distance(b.point,c.point)
++        val delta = distance(a.point,c.point)
++        val uncertainty = max(8.0,(a.point.accuracy+c.point.accuracy).toDouble())
++        return firstDistance >= 3.0 && step >= 3.0 && delta >= uncertainty &&
+             delta >= firstDistance + max(2.0,step*0.45)
+-        if (!coherent || (!gap && !plausible(a,b))) return Result()
+-        anchor = sample; candidate = null; needsSegment = false
+-        movingUntil = p.time + 12_000
+-        return Result(listOf(b,sample),true,gap)
++    }
++
++    private fun commitMovement(points: List<Sample>, split: Boolean): Result {
++        val last = checkNotNull(anchor)
++        val first = points.first()
++        // After a long stop, start a new segment at an actual recent accurate
++        // stationary fix at the same place. The old history stays untouched,
++        // and the stationary anchor itself contributes zero distance and area.
++        val departure = stationary?.takeIf { rest ->
++            split && rest.point.time > last.point.time &&
++                first.point.time-rest.point.time in 1L..20_000L &&
++                distance(last.point,rest.point) < 3.0 &&
++                distance(rest.point,first.point) >= 3.0 && plausible(rest,first)
++        }
++        anchor = points.last(); candidate = null; stationary = null; needsSegment = false
++        return Result(if (departure == null) points else listOf(departure)+points,
++            moving=true, startsSegment=split, departureAnchor=departure != null)
+     }
+ 
+     private fun distance(a: TrackPoint,b: TrackPoint) = TrackMath.haversineMeters(a.lat,a.lon,b.lat,b.lon)
+diff --git a/app/src/main/java/com/earthunlock/app/TrackStore.kt b/app/src/main/java/com/earthunlock/app/TrackStore.kt
+index c0b10f4..c86e881 100644
+--- a/app/src/main/java/com/earthunlock/app/TrackStore.kt
++++ b/app/src/main/java/com/earthunlock/app/TrackStore.kt
+@@ -157,6 +157,24 @@ class TrackStore(context: Context) : SQLiteOpenHelper(context, "earth_explorer.d
+     @Synchronized fun recordAndRevealNewSegment(point: TrackPoint, radiusMeters: Double = 12.0) =
+         recordFix(point, radiusMeters, startsSegment = true)
+ 
++    /** A measured recent parking fix, saved only when departure is confirmed.
++     * Start a fresh segment without attributing stationary drift or fog reveal.
++     * No schema changes; backup and daily totals use the ordinary zero-area row. */
++    @Synchronized fun recordDepartureAnchor(point: TrackPoint) {
++        require(TrackMath.isValidFix(point.lat, point.lon, point.accuracy, point.time))
++        val db = writableDatabase
++        db.beginTransaction()
++        try {
++            ensureDistanceStatsInitialized(db)
++            val previous = checkNotNull(readLastPoint(db))
++            require(TrackMath.isNewerFix(previous.time,point.time))
++            require(TrackMath.haversineMeters(previous.lat,previous.lon,point.lat,point.lon) < 3.0)
++            val id = insertPointAndUpdateStats(db,point,previous,startsSegment=true)
++            db.execSQL("UPDATE points SET new_area_m2=0 WHERE _id=?", arrayOf(id))
++            db.setTransactionSuccessful()
++        } finally { db.endTransaction() }
++    }
++
+     private fun recordFix(point: TrackPoint, radiusMeters: Double, startsSegment: Boolean) {
+         require(TrackMath.isValidFix(point.lat, point.lon, point.accuracy, point.time))
+         require(radiusMeters > 0.0 && radiusMeters <= 1_000.0 && radiusMeters.isFinite())
+diff --git a/app/src/main/java/com/earthunlock/app/TrackingPowerPolicy.kt b/app/src/main/java/com/earthunlock/app/TrackingPowerPolicy.kt
+index e36d015..8f3b152 100644
+--- a/app/src/main/java/com/earthunlock/app/TrackingPowerPolicy.kt
++++ b/app/src/main/java/com/earthunlock/app/TrackingPowerPolicy.kt
+@@ -11,17 +11,44 @@ internal object TrackingPowerPolicy {
+             displacementMeters >= MOVING_DISPLACEMENT_METERS
+ }
+ 
+-/** All intervals are elapsed-realtime milliseconds, independent of wall clock. */
++/** Three modes. Cold/no-fix startup must not spend eight minutes on high accuracy.
++ * A confirmed trip earns a bounded short-stop hold; long idle stays low power. */
+ internal class RecordingPowerState {
+     var standby = false
+         private set
++    var hold = false
++        private set
+     var deadline = 0L
+         private set
++    private var lastMovement: Long? = null
++
+     fun start(now: Long, probe: Boolean = false) {
+         standby = false
++        hold = false
++        lastMovement = null
+         deadline = now + if (probe) 25_000L else 60_000L
+     }
+-    fun moving(now: Long) { if (!standby) deadline = now + 60_000L }
+-    fun rest(now: Long, motionSensorArmed: Boolean = false) { standby = true; deadline = now + if (motionSensorArmed) 180_000L else 90_000L }
++    /** Returns true when the seven-second holding request must switch back to fast. */
++    fun moving(now: Long): Boolean {
++        if (standby) return false
++        val resumeFast = hold
++        hold = false
++        lastMovement = now
++        deadline = now + 60_000L
++        return resumeFast
++    }
++    fun canHold(now: Long): Boolean = !standby && !hold &&
++        (lastMovement?.let { now < it + 480_000L } ?: false)
++    fun beginHold() {
++        check(!standby && !hold)
++        hold = true
++        deadline = checkNotNull(lastMovement) + 480_000L
++    }
++    fun rest(now: Long, motionSensorArmed: Boolean = false) {
++        standby = true
++        hold = false
++        lastMovement = null
++        deadline = now + if (motionSensorArmed) 120_000L else 60_000L
++    }
+     fun due(now: Long) = now >= deadline
+ }
+diff --git a/app/src/main/res/values-ja/strings.xml b/app/src/main/res/values-ja/strings.xml
+index c34cba9..76e91be 100644
+--- a/app/src/main/res/values-ja/strings.xml
++++ b/app/src/main/res/values-ja/strings.xml
+@@ -115,7 +115,7 @@
+     <string name="language_japanese">日本語</string>
+     <string name="permission_required_body">移動経路の周囲12mの地図を公開するには正確な位置情報が必要です。アプリ設定で許可してから再試行してください。</string>
+     <string name="location_disclosure_body">MY EARTH は、記録を明示的に開始した場合にのみ GPS の緯度・経度、精度、測定時刻を処理し、現在地を表示して通った道の周辺の地図を公開します。\n\n記録を停止するまで、画面が消えているときや他のアプリを使用中も Android のフォアグラウンドサービスで位置情報の記録を継続し、記録通知を表示します。\n\n元の GPS 座標と時系列の移動経路は端末内に保存します。地図のみのバックアップに同意した場合、公開済みの 5m 地図セル識別子を Firebase に保存します。地図と足あとに別途同意した場合に限り GPS 座標、精度、経路、時刻も復元目的で保存します。地図表示のためタイル提供元へ地図領域のリクエストを送信する場合があります。\n\n同意しない場合は位置情報の権限を要求せず、記録を開始しません。</string>
+-    <string name="privacy_body">MY EARTH プライバシーポリシー（0.10.60）\n運営者・お問い合わせ：MY EARTH · headjin486@gmail.com\n\n1. 取り扱う情報と目的\n記録を開始した場合、GPS の緯度・経度、精度、時刻を処理し、現在地の表示、訪問済み地図の公開、記録統計を提供します。Firebase Authentication は匿名 ID と任意の Google アカウントの連携・復元に利用します。\n\n2. 位置情報の記録\n記録は利用者が開始し、アプリまたは通知から停止できます。画面が消えているときや他のアプリを使用中もフォアグラウンドサービスで記録します。再起動後の自動再開は別途同意し、正確な位置情報、バックグラウンド位置情報、通知を許可し、再起動または更新前に記録中だった場合に限り、アプリを閉じているときや使用していないときにも位置情報を収集します。自動再開の無効化、記録の停止、権限の取り消しが可能です。\n\n3. 保存と保持\n元の GPS 座標、時刻、移動経路は端末内のアプリ専用 SQLite に保存され、地図と足あとのバックアップに別途同意した場合のみクラウドにも保存されます。アプリデータの消去またはアンインストールにより端末内の記録は削除されます。Android の自動バックアップは無効です。地図のみのバックアップに同意した場合、公開済みの 5m 地図セル識別子を Firebase Cloud Firestore のソウルリージョンに UID ごとに保存します。足あとのバックアップに別途同意した場合、既存端末の GPS 座標、精度、測定時刻、移動経路、確認可能な新規公開面積もバックアップと復元の目的で UID ごとに Firebase に保存されます。新規バックアップ設定には Google 連携が必要です。旧匿名バックアップは連携するまで既存 UID に紐づきます。バックアップの無効化と削除は別の操作であり、クラウドのデータは削除を要求するまで保存されます。\n\n4. 外部サービス\nFirebase Authentication：認証とアカウント連携。Cloud Firestore：任意の地図および別途同意した足あとのバックアップ。OpenStreetMap ベースの地図提供元：地図表示のため IP アドレス、リクエストした地図領域、アクセス時刻が処理される場合があります。広告や分析目的で位置情報は収集しません。\n\n5. 利用者の選択\nAndroid の設定から権限を取り消し、アプリから記録、自動再開、バックアップを停止できます。アカウントおよびクラウドデータの削除を要求できます。端末内の記録とクラウドバックアップは別々です。\n\n6. お問い合わせ\nheadjin486@gmail.com</string>
++    <string name="privacy_body">MY EARTH プライバシーポリシー（0.10.61）\n運営者・お問い合わせ：MY EARTH · headjin486@gmail.com\n\n1. 取り扱う情報と目的\n記録を開始した場合、GPS の緯度・経度、精度、時刻を処理し、現在地の表示、訪問済み地図の公開、記録統計を提供します。Firebase Authentication は匿名 ID と任意の Google アカウントの連携・復元に利用します。\n\n2. 位置情報の記録\n記録は利用者が開始し、アプリまたは通知から停止できます。画面が消えているときや他のアプリを使用中もフォアグラウンドサービスで記録します。再起動後の自動再開は別途同意し、正確な位置情報、バックグラウンド位置情報、通知を許可し、再起動または更新前に記録中だった場合に限り、アプリを閉じているときや使用していないときにも位置情報を収集します。自動再開の無効化、記録の停止、権限の取り消しが可能です。\n\n3. 保存と保持\n元の GPS 座標、時刻、移動経路は端末内のアプリ専用 SQLite に保存され、地図と足あとのバックアップに別途同意した場合のみクラウドにも保存されます。アプリデータの消去またはアンインストールにより端末内の記録は削除されます。Android の自動バックアップは無効です。地図のみのバックアップに同意した場合、公開済みの 5m 地図セル識別子を Firebase Cloud Firestore のソウルリージョンに UID ごとに保存します。足あとのバックアップに別途同意した場合、既存端末の GPS 座標、精度、測定時刻、移動経路、確認可能な新規公開面積もバックアップと復元の目的で UID ごとに Firebase に保存されます。新規バックアップ設定には Google 連携が必要です。旧匿名バックアップは連携するまで既存 UID に紐づきます。バックアップの無効化と削除は別の操作であり、クラウドのデータは削除を要求するまで保存されます。\n\n4. 外部サービス\nFirebase Authentication：認証とアカウント連携。Cloud Firestore：任意の地図および別途同意した足あとのバックアップ。OpenStreetMap ベースの地図提供元：地図表示のため IP アドレス、リクエストした地図領域、アクセス時刻が処理される場合があります。広告や分析目的で位置情報は収集しません。\n\n5. 利用者の選択\nAndroid の設定から権限を取り消し、アプリから記録、自動再開、バックアップを停止できます。アカウントおよびクラウドデータの削除を要求できます。端末内の記録とクラウドバックアップは別々です。\n\n6. お問い合わせ\nheadjin486@gmail.com</string>
+     <string name="menu_profile">マイプロフィール</string>
+     <string name="menu_account">アカウントとバックアップ</string>
+     <string name="menu_location">位置情報と記録設定</string>
+diff --git a/app/src/main/res/values-ko/strings.xml b/app/src/main/res/values-ko/strings.xml
+index 04f5283..a5fa022 100644
+--- a/app/src/main/res/values-ko/strings.xml
++++ b/app/src/main/res/values-ko/strings.xml
+@@ -43,7 +43,7 @@
+     <string name="save">저장</string>
+     <string name="nickname_invalid">2~12자 문자·숫자·밑줄만 사용할 수 있습니다.</string>
+     <string name="privacy_title">MY EARTH 개인정보 처리 안내</string>
+-    <string name="privacy_body">MY EARTH 개인정보 처리방침 (0.10.60)\n운영자 및 문의: MY EARTH · headjin486@gmail.com\n\n1. 처리하는 정보와 목적\n사용자가 시작한 발자취 기록을 위해 GPS 위도·경도, 정확도, 시각을 처리하여 현재 위치, 지도 해금, 이동 통계를 제공합니다. Firebase 인증은 익명 UID 및 선택한 Google 계정 연결·복구에 이용합니다.\n\n2. 위치 기록\n기록은 사용자가 직접 시작하고 앱 또는 알림에서 종료할 수 있습니다. 화면이 꺼지거나 다른 앱을 사용하는 동안에도 포그라운드 서비스가 위치를 처리합니다. 재부팅·업데이트 후 자동 재개는 별도로 동의하고 정확한 위치·항상 허용·알림 권한을 허용한 경우에만 사용하며, 재부팅 또는 업데이트 전 기록이 진행 중이었을 때 앱이 닫혀 있거나 사용 중이 아닐 때에도 위치를 수집합니다. 자동 재개를 끄거나 기록을 종료하거나 권한을 철회할 수 있습니다.\n\n3. 저장 및 보유\n원본 GPS 좌표, 시각 및 이동 경로는 기기 내부 앱 전용 SQLite에 저장되며 지도와 발자취 백업에 별도로 동의한 경우에만 클라우드에도 저장합니다. 앱 데이터 삭제 또는 제거 시 로컬 기록은 삭제됩니다. Android 자동 백업은 꺼져 있습니다. 지도만 백업하기로 동의한 경우 해금된 5m 지도 셀 식별자를 Firebase Cloud Firestore 서울 리전에 UID별로 보관합니다. 발자취 백업에 별도로 동의하면 기존 기기의 GPS 좌표, 정확도, 측정 시각, 경로와 확인 가능한 신규 공개 면적도 UID별 Firebase에 백업·복원 목적으로 보관합니다. 새 백업 설정에는 Google 연결이 필요하며 이전 익명 계정 백업은 연결하기 전까지 기존 UID에 귀속됩니다. 백업 끄기와 서버 백업 삭제는 별개이며, 서버 백업은 이용자가 삭제할 때까지 보유합니다.\n\n4. 외부 서비스\nFirebase Authentication: 인증 및 Google 계정 연결. Firebase Cloud Firestore: 선택적 지도 및 별도 동의한 발자취 백업. OpenStreetMap 기반 지도 공급자: 지도 타일 요청 과정에서 IP, 요청 영역, 접속 시각 처리 가능. 광고·분석 목적으로 위치를 수집하지 않습니다.\n\n5. 이용자의 선택\nAndroid 설정에서 위치 및 알림 권한을 철회할 수 있고, 앱에서 기록·자동 재개·클라우드 백업을 끄거나 계정 및 클라우드 데이터 삭제를 요청할 수 있습니다. 서버 백업 삭제와 기기 내부 기록 삭제는 별개입니다.\n\n6. 문의\nheadjin486@gmail.com</string>
++    <string name="privacy_body">MY EARTH 개인정보 처리방침 (0.10.61)\n운영자 및 문의: MY EARTH · headjin486@gmail.com\n\n1. 처리하는 정보와 목적\n사용자가 시작한 발자취 기록을 위해 GPS 위도·경도, 정확도, 시각을 처리하여 현재 위치, 지도 해금, 이동 통계를 제공합니다. Firebase 인증은 익명 UID 및 선택한 Google 계정 연결·복구에 이용합니다.\n\n2. 위치 기록\n기록은 사용자가 직접 시작하고 앱 또는 알림에서 종료할 수 있습니다. 화면이 꺼지거나 다른 앱을 사용하는 동안에도 포그라운드 서비스가 위치를 처리합니다. 재부팅·업데이트 후 자동 재개는 별도로 동의하고 정확한 위치·항상 허용·알림 권한을 허용한 경우에만 사용하며, 재부팅 또는 업데이트 전 기록이 진행 중이었을 때 앱이 닫혀 있거나 사용 중이 아닐 때에도 위치를 수집합니다. 자동 재개를 끄거나 기록을 종료하거나 권한을 철회할 수 있습니다.\n\n3. 저장 및 보유\n원본 GPS 좌표, 시각 및 이동 경로는 기기 내부 앱 전용 SQLite에 저장되며 지도와 발자취 백업에 별도로 동의한 경우에만 클라우드에도 저장합니다. 앱 데이터 삭제 또는 제거 시 로컬 기록은 삭제됩니다. Android 자동 백업은 꺼져 있습니다. 지도만 백업하기로 동의한 경우 해금된 5m 지도 셀 식별자를 Firebase Cloud Firestore 서울 리전에 UID별로 보관합니다. 발자취 백업에 별도로 동의하면 기존 기기의 GPS 좌표, 정확도, 측정 시각, 경로와 확인 가능한 신규 공개 면적도 UID별 Firebase에 백업·복원 목적으로 보관합니다. 새 백업 설정에는 Google 연결이 필요하며 이전 익명 계정 백업은 연결하기 전까지 기존 UID에 귀속됩니다. 백업 끄기와 서버 백업 삭제는 별개이며, 서버 백업은 이용자가 삭제할 때까지 보유합니다.\n\n4. 외부 서비스\nFirebase Authentication: 인증 및 Google 계정 연결. Firebase Cloud Firestore: 선택적 지도 및 별도 동의한 발자취 백업. OpenStreetMap 기반 지도 공급자: 지도 타일 요청 과정에서 IP, 요청 영역, 접속 시각 처리 가능. 광고·분석 목적으로 위치를 수집하지 않습니다.\n\n5. 이용자의 선택\nAndroid 설정에서 위치 및 알림 권한을 철회할 수 있고, 앱에서 기록·자동 재개·클라우드 백업을 끄거나 계정 및 클라우드 데이터 삭제를 요청할 수 있습니다. 서버 백업 삭제와 기기 내부 기록 삭제는 별개입니다.\n\n6. 문의\nheadjin486@gmail.com</string>
+     <string name="brand_tagline">내가 걸어온 길, 나만의 지도가 되다.</string>\n    <string name="dashboard_menu">앱 메뉴</string>
+     <string name="dashboard_footsteps">👣 나의 발자취</string>
+     <string name="dashboard_earth_percent">지구 전체 지도 대비 %1$s</string>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index f4b1a8c..ee5c100 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -43,7 +43,7 @@
+     <string name="save">Save</string>
+     <string name="nickname_invalid">Use 2–12 letters, numbers, or underscores.</string>
+     <string name="privacy_title">MY EARTH Privacy Notice</string>
+-    <string name="privacy_body">MY EARTH Privacy Policy (0.10.60)\nOperator and inquiries: MY EARTH · headjin486@gmail.com\n\n1. Data and purpose\nWhen you start recording, GPS latitude, longitude, accuracy and time are processed to show your position, reveal visited map areas and calculate recording statistics. Firebase Authentication supports anonymous IDs and optional Google account linking and recovery.\n\n2. Location recording\nYou start recording yourself and can stop in the app or notification. The foreground service records while the screen is off or another app is open. Optional reboot or app-update auto-resume collects location even when the app is closed or not in use, only if you separately consent, allow precise and background location and notifications, and recording was active before reboot or update. Disable auto-resume, stop recording or revoke permissions at any time.\n\n3. Storage and retention\nGPS coordinates, timestamps and routes stay in app-private SQLite unless you explicitly choose map and footsteps backup. Clearing app data or uninstalling deletes local records. Android automatic backup is disabled. With map-only consent, unlocked 5 m map cell IDs are stored in Firebase Cloud Firestore\'s Seoul region by UID, when you separately opt in to backup. If you separately choose footsteps backup, GPS coordinates, accuracy, measurement timestamps, route segments and known daily reveal contributions are also stored under your Firebase UID for backup and restoration. Existing device records are included. New backup setup requires Google linking; older anonymous backups remain tied to their existing UID until linked. Disabling backup does not delete existing cloud data; it is retained until you request deletion.\n\n4. External services\nFirebase Authentication: authentication and account linking. Cloud Firestore: optional map and separately consented footsteps backup. OpenStreetMap-based tile provider: IP address, requested tile areas and access times may be processed for map display. Location is not collected for advertising or analytics.\n\n5. Your choices\nRevoke permissions in Android settings; stop recording or disable auto-resume and backup in the app. You may request deletion of your account and cloud data. Local history and cloud backups are separate.\n\n6. Contact\nheadjin486@gmail.com</string>
++    <string name="privacy_body">MY EARTH Privacy Policy (0.10.61)\nOperator and inquiries: MY EARTH · headjin486@gmail.com\n\n1. Data and purpose\nWhen you start recording, GPS latitude, longitude, accuracy and time are processed to show your position, reveal visited map areas and calculate recording statistics. Firebase Authentication supports anonymous IDs and optional Google account linking and recovery.\n\n2. Location recording\nYou start recording yourself and can stop in the app or notification. The foreground service records while the screen is off or another app is open. Optional reboot or app-update auto-resume collects location even when the app is closed or not in use, only if you separately consent, allow precise and background location and notifications, and recording was active before reboot or update. Disable auto-resume, stop recording or revoke permissions at any time.\n\n3. Storage and retention\nGPS coordinates, timestamps and routes stay in app-private SQLite unless you explicitly choose map and footsteps backup. Clearing app data or uninstalling deletes local records. Android automatic backup is disabled. With map-only consent, unlocked 5 m map cell IDs are stored in Firebase Cloud Firestore\'s Seoul region by UID, when you separately opt in to backup. If you separately choose footsteps backup, GPS coordinates, accuracy, measurement timestamps, route segments and known daily reveal contributions are also stored under your Firebase UID for backup and restoration. Existing device records are included. New backup setup requires Google linking; older anonymous backups remain tied to their existing UID until linked. Disabling backup does not delete existing cloud data; it is retained until you request deletion.\n\n4. External services\nFirebase Authentication: authentication and account linking. Cloud Firestore: optional map and separately consented footsteps backup. OpenStreetMap-based tile provider: IP address, requested tile areas and access times may be processed for map display. Location is not collected for advertising or analytics.\n\n5. Your choices\nRevoke permissions in Android settings; stop recording or disable auto-resume and backup in the app. You may request deletion of your account and cloud data. Local history and cloud backups are separate.\n\n6. Contact\nheadjin486@gmail.com</string>
+     <string name="brand_tagline">YOUR FOOTSTEPS. YOUR WORLD.</string>\n    <string name="dashboard_menu">App menu</string>
+     <string name="dashboard_footsteps">👣 My footsteps</string>
+     <string name="dashboard_earth_percent">Earth map share: %1$s</string>
+diff --git a/app/src/test/java/com/earthunlock/app/PreciseMovementFilterTest.kt b/app/src/test/java/com/earthunlock/app/PreciseMovementFilterTest.kt
+index d26a520..fa9190a 100644
+--- a/app/src/test/java/com/earthunlock/app/PreciseMovementFilterTest.kt
++++ b/app/src/test/java/com/earthunlock/app/PreciseMovementFilterTest.kt
+@@ -45,12 +45,81 @@ class PreciseMovementFilterTest {
+         assertTrue(f.accept(s(8.0,9,speed=1.4f,error=.2f)).moving)
+         assertTrue(f.accept(s(85.0,12)).points.isEmpty())
+     }
++    @Test fun coldStartRetainsFirstThreeCoherentFixesWithoutSpeed() {
++        val f = PreciseMovementFilter()
++        assertTrue(f.accept(s(0.0,0)).points.isEmpty())
++        assertTrue(f.accept(s(18.0,3)).points.isEmpty())
++        val result = f.accept(s(36.0,6))
++        assertTrue(result.moving); assertTrue(result.startsSegment)
++        assertEquals(listOf(s(0.0,0),s(18.0,3),s(36.0,6)),result.points)
++    }
++    @Test fun coldStartRejectsJumpAndReturnWithoutInventingPath() {
++        val f = PreciseMovementFilter()
++        assertTrue(f.accept(s(0.0,0)).points.isEmpty())
++        assertTrue(f.accept(s(100.0,3)).points.isEmpty())
++        assertTrue(f.accept(s(0.0,6)).points.isEmpty())
++        val stable = f.accept(s(1.0,9))
++        assertFalse(stable.moving); assertEquals(1,stable.points.size)
++    }
++    @Test fun fiveMinuteParkingUsesFreshObservedAnchorWithoutStationaryDrift() {
++        val f = seeded()
++        val parked=s(20.0,9,speed=3f,error=.2f)
++        assertTrue(f.accept(parked).moving)
++        for(i in 1..40) {
++            assertTrue(f.accept(s(20.3,9L+i*7,speed=0f,error=.3f)).points.isEmpty())
++        }
++        val departure=s(20.4,305,speed=0f,error=.3f)
++        assertTrue(f.accept(departure).points.isEmpty())
++        val first=s(55.0,312,speed=5f,error=.3f)
++        val resumed=f.accept(first)
++        assertTrue(resumed.moving); assertTrue(resumed.startsSegment); assertTrue(resumed.departureAnchor)
++        assertEquals(listOf(departure,first),resumed.points)
++    }
++    @Test fun slowUnknownSpeedRestartKeepsBufferedFirstMovingFix() {
++        val f=seeded()
++        val parked=s(0.5,295)
++        assertTrue(f.accept(parked).points.isEmpty())
++        val first=s(12.0,302)
++        assertTrue(f.accept(first).points.isEmpty())
++        val second=s(25.0,309)
++        val result=f.accept(second)
++        assertTrue(result.moving); assertTrue(result.departureAnchor)
++        assertEquals(listOf(parked,first,second),result.points)
++    }
++    @Test fun staleOrUnobservedDepartureMustRemainDisconnected() {
++        val f=seeded()
++        f.accept(s(0.5,100))
++        val result=f.accept(s(150.0,305,speed=6f,error=.2f))
++        assertTrue(result.startsSegment); assertFalse(result.departureAnchor)
++        assertEquals(1,result.points.size)
++    }
++    @Test fun deepStandbyDoesNotReuseStaleParkingFix() {
++        val f=seeded()
++        f.accept(s(0.5,100))
++        f.pause()
++        val result=f.accept(s(50.0,105,speed=6f,error=.2f))
++        assertTrue(result.startsSegment); assertFalse(result.departureAnchor)
++    }
++    @Test fun confirmedTripHoldsForEightMinutesAndFastRestarts() {
++        val state=RecordingPowerState()
++        state.start(0); state.moving(10_000)
++        assertFalse(state.due(69_999)); assertTrue(state.due(70_000))
++        assertTrue(state.canHold(70_000)); state.beginHold()
++        assertTrue(state.hold); assertFalse(state.standby)
++        assertFalse(state.due(310_000)); assertTrue(state.moving(310_000))
++        assertFalse(state.hold); assertTrue(state.due(370_000))
++        state.beginHold(); assertFalse(state.due(789_999)); assertTrue(state.due(790_000))
++        assertFalse(state.canHold(790_000))
++        state.rest(790_000); assertTrue(state.standby)
++    }
+     @Test fun noFixAndMotionSensorFallbackHaveBoundedDeadlines() {
+         val state = RecordingPowerState()
+         state.start(0); assertFalse(state.due(59_999)); assertTrue(state.due(60_000))
+-        state.rest(60_000); assertTrue(state.standby); assertTrue(state.due(150_000))
+-        state.start(150_000,probe=true); assertFalse(state.standby); assertTrue(state.due(175_000))
+-        state.rest(175_000,motionSensorArmed=true); assertTrue(state.due(355_000))
++        assertFalse(state.canHold(60_000))
++        state.rest(60_000); assertTrue(state.standby); assertTrue(state.due(120_000))
++        state.start(120_000,probe=true); assertFalse(state.standby); assertTrue(state.due(145_000))
++        assertFalse(state.canHold(145_000))
++        state.rest(145_000,motionSensorArmed=true); assertTrue(state.due(265_000))
+         state.start(180_000); state.moving(200_000); assertTrue(state.due(260_000))
+     }
+ }
+diff --git a/scripts/verify-play-release-policy.py b/scripts/verify-play-release-policy.py
+index a362aa2..392067b 100644
+--- a/scripts/verify-play-release-policy.py
++++ b/scripts/verify-play-release-policy.py
+@@ -57,8 +57,8 @@ assert restore.index("FirebaseBackupManager.setEnabled(this, false)") < restore.
+ 
+ 
+ assert 'collection("exploration_backups").document(user.uid).collection("chunks")' in manager
+-assert 'versionCode = 113' in gradle
+-assert 'versionName = "0.10.60"' in gradle
++assert 'versionCode = 114' in gradle
++assert 'versionName = "0.10.61"' in gradle
+ assert 'isMinifyEnabled = true' in gradle
+ assert 'isShrinkResources = true' in gradle
+ assert 'proguard-android-optimize.txt' in gradle
+diff --git a/scripts/verify-v1061-continuity.py b/scripts/verify-v1061-continuity.py
+new file mode 100644
+index 0000000..ec2bd10
+--- /dev/null
++++ b/scripts/verify-v1061-continuity.py
+@@ -0,0 +1,18 @@
++from pathlib import Path
++root=Path("app/src/main")
++src=root/"java/com/earthunlock/app"
++s=(src/"LocationTrackingService.kt").read_text()
++p=(src/"TrackingPowerPolicy.kt").read_text()
++f=(src/"PreciseMovementFilter.kt").read_text()
++db=(src/"TrackStore.kt").read_text()
++gradle=Path("app/build.gradle.kts").read_text()
++assert "versionCode = 114" in gradle and 'versionName = "0.10.61"' in gradle
++assert '540_000L' not in p and '480_000L' in p
++assert 'fast -> 3_000L; precise -> 7_000L; else -> 15_000L' in s
++assert 'power.canHold(now())' in s and 'power.beginHold()' in s and 'power.moving(now())' in s
++assert 'stationary = sample' in f and 'departureAnchor' in f and 'rest.point.time' in f
++assert 'store.recordDepartureAnchor(point)' in s
++assert 'startsSegment=true' in db and 'UPDATE points SET new_area_m2=0 WHERE _id=?' in db
++assert 'SQLiteOpenHelper(context, "earth_explorer.db", null, 8)' in db
++assert 'ACTIVITY_RECOGNITION' not in (root/"AndroidManifest.xml").read_text()
++print("PASS: three bounded recording modes, measured departure anchors, unchanged database schema and release identity")
