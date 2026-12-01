@@ -362,7 +362,7 @@ adb shell pm grant "$PKG" android.permission.ACCESS_BACKGROUND_LOCATION
 adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS
 ui_find content-desc "App menu" tap
 ui_find text "Location and recording" tap
-ui_find text "Resume recording after reboot" tap
+ui_find text "Configure auto-resume" tap
 ui_find text "Agree and enable auto-resume" tap
 ui_find text "In app info" check
 adb shell input keyevent 4
