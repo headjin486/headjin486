@@ -17,6 +17,8 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
       - name: Download exact signed v0.10.56 APK
         uses: actions/download-artifact@v4
         with:
