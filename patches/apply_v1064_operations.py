@@ -167,4 +167,50 @@ class IdleBackupCheckpointTest {
     }
 }
 ''')
+# Long-idle precision probes only: preserve moving/hold requests and fallback without sensor.
+power=pkg/'TrackingPowerPolicy.kt'
+replace(power,'    private var lastMovement: Long? = null','    private var lastMovement: Long? = null\n    private var idleSince: Long? = null')
+replace(power,'        lastMovement = null\n        deadline = now + if (probe) 25_000L else 60_000L','        lastMovement = null\n        if (!probe) idleSince = null\n        deadline = now + if (probe) 25_000L else 60_000L')
+replace(power,'        lastMovement = now\n        deadline','        lastMovement = now\n        idleSince = null\n        deadline')
+replace(power,'        deadline = now + if (motionSensorArmed) 120_000L else 60_000L','''        val since = idleSince ?: now.also { idleSince = it }
+        // Keep the independent balanced-location subscription and motion trigger.
+        // Never extend the fallback on devices where the trigger cannot be armed.
+        val interval = when {
+            !motionSensorArmed -> 60_000L
+            now - since >= 30 * 60_000L -> 300_000L
+            now - since >= 10 * 60_000L -> 180_000L
+            else -> 120_000L
+        }
+        deadline = now + interval''')
+write(root/'app/src/test/java/com/earthunlock/app/LongIdlePowerTest.kt','''package com.earthunlock.app
+import org.junit.Assert.*
+import org.junit.Test
+
+class LongIdlePowerTest {
+    @Test fun longIdleWithArmedSensorUsesBoundedProbes() {
+        val s = RecordingPowerState()
+        s.start(0); s.rest(60_000,true)
+        assertEquals(180_000L,s.deadline)
+        s.start(660_000,true); s.rest(685_000,true)
+        assertEquals(865_000L,s.deadline)
+        s.start(1_860_000,true); s.rest(1_885_000,true)
+        assertEquals(2_185_000L,s.deadline)
+        s.start(2_185_000,true); s.rest(2_210_000,false)
+        assertEquals(2_270_000L,s.deadline)
+    }
+    @Test fun actualWakeResetsLongIdleAndPreservesShortStop() {
+        val s = RecordingPowerState()
+        s.rest(0,true)
+        s.start(1_900_000,false)
+        s.moving(1_903_000)
+        assertEquals(1_963_000L,s.deadline)
+        assertTrue(s.canHold(1_963_000))
+        s.beginHold()
+        assertEquals(2_383_000L,s.deadline)
+        s.rest(2_383_000,true)
+        assertEquals(2_503_000L,s.deadline)
+    }
+}
+''')
+
 print('Applied v0.10.64 operations patch')
