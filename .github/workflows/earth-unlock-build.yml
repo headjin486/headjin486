@@ -2,7 +2,7 @@ name: MY EARTH Android Build
 
 on:
   push:
-    branches: [my-earth-v1064-operations]
+    branches: [my-earth-v1065-network]
     paths:
       - 'EarthExplorerAndroid_MVP_v0.7.4_Source.zip'
       - '.github/workflows/earth-unlock-build.yml'
@@ -15,7 +15,7 @@ permissions:
   contents: read
   actions: read
 
-# MY EARTH release pipeline: source ZIP + ordered patches; release candidate v0.10.64
+# MY EARTH release pipeline: source ZIP + ordered patches; release candidate v0.10.65
 jobs:
   firebase-rules:
     runs-on: ubuntu-latest
@@ -264,12 +264,15 @@ jobs:
         run: python patches/apply_v1063_quiet_zoom.py source
       - name: Apply v0.10.64 map and backup operations improvements
         run: python patches/apply_v1064_operations.py source
+      - name: Apply v0.10.65 conservative network improvements
+        run: python patches/apply_v1065_network.py source
       - name: Verify continuity and motion, notification and adaptive layout safeguards
         working-directory: source
         run: |
           python scripts/verify-v1060-stability.py
           python scripts/verify-v1061-continuity.py
           python scripts/verify-v1063-ui.py
+          python scripts/verify-v1065-network.py
       - name: Verify branded UI and existing consent safeguards
         working-directory: source
         run: python scripts/verify-brand-ui.py
@@ -372,17 +375,17 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Download actual signed v0.10.62 APK for direct upgrade
+      - name: Download actual signed v0.10.64 APK for direct upgrade
         uses: actions/download-artifact@v4
         with:
           name: MY-EARTH-signed-APK
-          run-id: 46566719418
+          run-id: 47017179991
           github-token: ${{ github.token }}
-          path: previous-1062
+          path: previous-1064
       - name: Stage exact signed candidate APK
         run: |
-          mkdir -p candidate-1064
-          cp source/app/build/outputs/apk/release/app-release.apk candidate-1064/app-release.apk
+          mkdir -p candidate-1065
+          cp source/app/build/outputs/apk/release/app-release.apk candidate-1065/app-release.apk
       - name: Compile isolated Android platform-only regression harness
         env:
           ANDROID_SIGNING_BUNDLE: ${{ secrets.ANDROID_SIGNING_BUNDLE }}
@@ -410,8 +413,8 @@ jobs:
               subprocess.run([os.environ['BT']+'/apksigner','sign','--ks',str(key),'--ks-key-alias',values['keyAlias'],'--ks-pass','env:HARNESS_STORE_PW','--key-pass','env:HARNESS_KEY_PW','--out','platform-test.apk','aligned-harness.apk'],env=env,check=True)
           PY
           "$BT/apksigner" verify platform-test.apk
-          "$BT/apksigner" verify candidate-1064/app-release.apk
-          "$BT/apksigner" verify previous-1062/app-release.apk
+          "$BT/apksigner" verify candidate-1065/app-release.apk
+          "$BT/apksigner" verify previous-1064/app-release.apk
           echo 'Isolated platform harness compiled and signed'
       - name: Android 16 direct upgrade, adaptive zoom and notification identity
         timeout-minutes: 40
@@ -420,12 +423,12 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MY-EARTH-1064-ui-test
+          name: MY-EARTH-1065-ui-test
           path: |
-            dashboard-1064-zoom.png
-            dashboard-1064-wide-zoom.png
-            timeline-1064-zoom.png
-            notification-1064.png
-            license-1064.png
+            dashboard-1065-zoom.png
+            dashboard-1065-wide-zoom.png
+            timeline-1065-zoom.png
+            notification-1065.png
+            license-1065.png
           if-no-files-found: warn
           retention-days: 30
