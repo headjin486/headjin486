@@ -377,13 +377,21 @@ public final class ReleaseHarness extends Instrumentation {
             double before=stat(st,"distanceMeters").doubleValue();
             Method anchor=storeClass.getDeclaredMethod("recordDepartureAnchor",pointClass);
             anchor.setAccessible(true);
-            anchor.invoke(st,pointConstructor.newInstance(36.15001,128.35,5f,ts+300000));
+            // A 9m offset is outside the new bounded tolerance; reject without mutation.
+            try {
+                anchor.invoke(st,pointConstructor.newInstance(36.15009,128.35,5f,ts+295000));
+                throw new AssertionError("Far anchor was accepted");
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                require(e.getCause() instanceof IllegalArgumentException,"Wrong rejection for far anchor");
+            }
+            // Measured ~5.6m GPS offset with 5m reported uncertainty; zero distance/area.
+            anchor.invoke(st,pointConstructor.newInstance(36.15005,128.35,5f,ts+300000));
             require(stat(st,"distanceMeters").doubleValue()==before,"Stationary anchor counted movement");
             require(stat(st,"exploredAreaSquareMeters").doubleValue()==area,"Stationary anchor revealed map");
             try(Cursor c=st.getReadableDatabase().rawQuery("SELECT starts_segment,new_area_m2 FROM points ORDER BY time DESC LIMIT 1",null)) {
                 require(c.moveToFirst()&&c.getInt(0)==1&&c.getDouble(1)==0.0,"Anchor missing zero-area segment mark");
             }
-            record(st,new double[]{36.15020,128.35,5,ts+307000});
+            record(st,new double[]{36.15024,128.35,5,ts+307000});
             double delta=stat(st,"distanceMeters").doubleValue()-before;
             require(delta>20 && delta<22,"Wrong distance for observed departure: "+delta);
             Method day=methodStarting("timelineDay",java.time.LocalDate.class,java.time.ZoneId.class);
@@ -398,6 +406,11 @@ public final class ReleaseHarness extends Instrumentation {
             SQLiteDatabase db=st.getReadableDatabase();
             try(Cursor c=db.rawQuery("SELECT count(*) FROM points WHERE lat BETWEEN 36.20019 AND 36.20081 AND lon BETWEEN 128.40019 AND 128.40081",null)) {
                 require(c.moveToFirst()&&c.getInt(0)>=3,"Initial real drive did not persist");
+            }
+            // The one-minute signal stop was at .2004/.4004. Require a real
+            // connected outgoing fix, not a new segment or only later points.
+            try(Cursor c=db.rawQuery("SELECT count(*) FROM points WHERE lat BETWEEN 36.20046 AND 36.20061 AND lon BETWEEN 128.40046 AND 128.40061 AND starts_segment=0",null)) {
+                require(c.moveToFirst()&&c.getInt(0)>0,"Signal departure did not persist a connected fix");
             }
             // Require a measured parking endpoint, followed by a connected
             // outgoing GPS row; a missing marker or synthetic long connector fails.
@@ -453,4 +466,5 @@ public final class ReleaseHarness extends Instrumentation {
         require(rings!=null&&rings.size()==3,"Expected exterior, hole and standalone cell, got "+(rings==null?"null":rings.size()));
     }
 }
+
 

@@ -160,8 +160,19 @@ check_zoom() {
   w=${dims%x*}; h=${dims#*x}
   adb shell input swipe $((w/3)) $((h/2)) $((w/2)) $((h/2)) 250
   adb exec-out screencap -p > "$label.png"
-  adb shell uiautomator dump /sdcard/my-earth-smoke.xml >/dev/null
-  adb pull /sdcard/my-earth-smoke.xml /tmp/my-earth-smoke.xml >/dev/null
+  # Screenshot capture and Android's idle detection can outlast the 3.5s
+  # auto-hide. Refresh once before each hierarchy capture, never skip geometry.
+  local visible=0
+  for attempt in $(seq 1 3); do
+    if adb shell "input swipe $((w/3)) $((h/2)) $((w/2)) $((h/2)) 150; uiautomator dump /sdcard/my-earth-smoke.xml" >/dev/null 2>&1 &&
+       adb pull /sdcard/my-earth-smoke.xml /tmp/my-earth-smoke.xml >/dev/null 2>&1 &&
+       grep -Fq 'content-desc="Zoom in"' /tmp/my-earth-smoke.xml &&
+       grep -Fq 'content-desc="Zoom out"' /tmp/my-earth-smoke.xml; then
+      visible=1; break
+    fi
+    sleep 1
+  done
+  [[ "$visible" == 1 ]] || { echo "FAIL: $label zoom buttons absent in 3 captures"; cat /tmp/my-earth-smoke.xml || true; return 1; }
   coords=$(python3 - <<'XMLPY'
 import re,xml.etree.ElementTree as ET
 nodes=list(ET.parse('/tmp/my-earth-smoke.xml').iter('node'))
@@ -220,11 +231,58 @@ adb shell pm grant "$PKG" android.permission.ACCESS_COARSE_LOCATION
 adb shell pm grant "$PKG" android.permission.ACCESS_FINE_LOCATION
 adb shell pm grant "$PKG" android.permission.ACCESS_BACKGROUND_LOCATION
 adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS
-adb emu geo fix 128.4015 36.2015
-adb logcat -c
+adb emu geo fix 128.4000 36.2000
 ui_find text "Start recording" tap
 ui_find text "Agree and start" tap
 ui_find text "Stop recording" check
+adb logcat -c
+adb shell input keyevent 3
+for n in $(seq 1 4); do
+  adb emu geo fix "128.400${n}" "36.200${n}"
+  sleep 5
+done
+# One-minute signal: remain in the fast request, resume from measured fixes.
+for n in $(seq 1 12); do adb emu geo fix 128.4004 36.2004; sleep 5; done
+if adb logcat -d -s MyEarthTracking:I | grep -E 'mode=standby|mode=hold'; then
+  echo 'FAIL: short signal stop left fast mode'; exit 1
+fi
+for n in $(seq 5 8); do
+  adb emu geo fix "128.400${n}" "36.200${n}"
+  sleep 5
+done
+# Five-minute parking: remain precise, then check the actual stored route.
+for n in $(seq 1 60); do adb emu geo fix 128.4008 36.2008; sleep 5; done
+adb logcat -d -s MyEarthTracking:I | tee /tmp/parking-modes.txt
+grep -F 'mode=hold' /tmp/parking-modes.txt
+if grep -F 'mode=standby' /tmp/parking-modes.txt; then
+  echo 'FAIL: five-minute stop entered deep standby'; exit 1
+fi
+for n in $(seq 9 15); do
+  LAT=$(python -c "print(f'{36.2+$n/10000:.6f}')")
+  LON=$(python -c "print(f'{128.4+$n/10000:.6f}')")
+  adb emu geo fix "$LON" "$LAT"
+  sleep 5
+done
+for n in $(seq 1 3); do adb emu geo fix 128.4015 36.2015; sleep 3; done
+adb logcat -d -s MyEarthTracking:I | tee /tmp/restart-modes.txt
+grep -F 'mode=precise' /tmp/restart-modes.txt
+adb shell am start -W -n "$ACT"
+ui_find text "Stop recording" tap
+ui_find text "Start recording" check
+adb install platform-test.apk
+run_platform_test verifyParkingRoute
+run_platform_test verifyTimelineRestore
+adb uninstall com.earthunlock.releaseharness
+launch_check post-drive
+ui_find content-desc "My footsteps" tap
+ui_find text "Newly revealed area" check
+adb exec-out screencap -p > timeline-1064-zoom.png
+adb shell input keyevent 4
+# Separate cold-start/standby notification test; keep the normal schedule.
+adb emu geo fix 128.4015 36.2015
+ui_find text "Start recording" tap
+ui_find text "Stop recording" check
+adb logcat -c
 adb shell dumpsys notification --noredact > /tmp/notification-start.txt
 adb shell input keyevent 3
 for n in $(seq 1 12); do adb emu geo fix 128.4015 36.2015; sleep 7; done
@@ -273,3 +331,4 @@ if adb shell dumpsys activity services "$PKG" | grep -F 'isForeground=true'; the
   echo 'FAIL: explicit stop left foreground recording active'; exit 1
 fi
 echo 'PASS: exact 0.10.64 signed APK direct upgrade, map UI and foreground notification regression'
+
