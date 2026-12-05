@@ -123,11 +123,11 @@ run_platform_test() {
   grep -F 'INSTRUMENTATION_CODE: -1' "/tmp/my-earth-$mode.txt"
   grep -F 'PASS:' "/tmp/my-earth-$mode.txt"
 }
-test -s previous-1064/app-release.apk
-test -s candidate-1065/app-release.apk
+test -s previous-1065/app-release.apk
+test -s candidate-1066/app-release.apk
 test -s platform-test.apk
-adb install previous-1064/app-release.apk
-launch_check old-1064
+adb install previous-1065/app-release.apk
+launch_check old-1065
 ui_find text English tap
 sleep 3
 ui_find class android.widget.EditText tap
@@ -137,14 +137,14 @@ sleep 3
 ui_find text "Open my map" tap
 ui_find text SmokeTest check
 adb install platform-test.apk
-run_platform_test seed64
-adb install -r candidate-1065/app-release.apk
+run_platform_test seed65
+adb install -r candidate-1066/app-release.apk
 sleep 6
 if adb shell dumpsys activity services "$PKG" | grep -F 'isForeground=true'; then
   echo 'FAIL: stopped recording restarted on package replacement'; exit 1
 fi
-echo 'PASS: direct 0.10.64 to 0.10.65 stopped update did not start recording'
-launch_check direct-upgrade-1064
+echo 'PASS: direct 0.10.65 to 0.10.66 stopped update did not start recording'
+launch_check direct-upgrade-1065
 run_platform_test verifyPolish
 run_platform_test verifyTimelineRestore
 run_platform_test verifyDepartureAnchor
@@ -154,7 +154,7 @@ ui_find text "Revealed area" check
 ui_find content-desc "App menu" tap
 ui_find text "Open-source licences" tap
 ui_find text "osmdroid 6.1.20" check
-adb exec-out screencap -p > license-1065.png
+adb exec-out screencap -p > license-1066.png
 ui_find text "Close" tap
 check_zoom() {
   local label="$1" dims w h coords
@@ -209,12 +209,12 @@ assert not any(n.get('content-desc') in ('Zoom in','Zoom out') for n in ET.parse
 XMLPY
   echo "PASS: $label idle controls hidden after use"
 }
-check_zoom dashboard-1065-zoom
+check_zoom dashboard-1066-zoom
 adb shell wm size 1440x1552
 adb shell wm density 320
 sleep 4
 ui_find text SmokeTest check
-check_zoom dashboard-1065-wide-zoom
+check_zoom dashboard-1066-wide-zoom
 adb shell wm size reset
 adb shell wm density reset
 sleep 4
@@ -223,7 +223,7 @@ ui_find text "Monthly total" check
 ui_find text "Newly revealed area" check
 ui_find content-desc "Zoom in" check
 ui_find content-desc "Zoom out" check
-adb exec-out screencap -p > timeline-1065-zoom.png
+adb exec-out screencap -p > timeline-1066-zoom.png
 ui_find content-desc "Zoom in" tap
 ui_find content-desc "Zoom out" tap
 adb shell input keyevent 4
@@ -278,7 +278,7 @@ adb uninstall com.earthunlock.releaseharness
 launch_check post-drive
 ui_find content-desc "My footsteps" tap
 ui_find text "Newly revealed area" check
-adb exec-out screencap -p > timeline-1065-zoom.png
+adb exec-out screencap -p > timeline-1066-zoom.png
 adb shell input keyevent 4
 # Separate cold-start/standby notification test; keep the normal schedule.
 adb emu geo fix 128.4015 36.2015
@@ -323,7 +323,7 @@ print('PASS: same foreground notification update timestamp across standby and pr
 PY
 adb shell cmd statusbar expand-notifications
 sleep 1
-adb exec-out screencap -p > notification-1065.png
+adb exec-out screencap -p > notification-1066.png
 adb shell cmd statusbar collapse
 adb shell am start -W -n "$ACT"
 ui_find text "Stop recording" tap
@@ -332,5 +332,5 @@ sleep 2
 if adb shell dumpsys activity services "$PKG" | grep -F 'isForeground=true'; then
   echo 'FAIL: explicit stop left foreground recording active'; exit 1
 fi
-echo 'PASS: exact 0.10.64 signed APK direct upgrade, map UI and foreground notification regression'
+echo 'PASS: exact 0.10.65 signed APK direct upgrade, map UI and foreground notification regression'
 

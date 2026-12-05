@@ -56,8 +56,8 @@ public final class ReleaseHarness extends Instrumentation {
                     .putBoolean("boot_resume_opt_in_v1",true).putBoolean("recording_requested",false).commit(),
                     "seed resume prefs failed");
                 result.putString("stream","\nPASS: old app baseline seeded and golden records saved\n");
-            } else if ("seed58".equals(mode) || "seed64".equals(mode)) {
-                require(("seed64".equals(mode)?"0.10.64":"0.10.58").equals(version),"direct seed version mismatch");
+            } else if ("seed58".equals(mode) || "seed65".equals(mode)) {
+                require(("seed65".equals(mode)?"0.10.65":"0.10.58").equals(version),"direct seed version mismatch");
                 try(SQLiteOpenHelper st=open()){
                     require(stat(st,"count").intValue()==0,"seed must start empty");
                     for(double[] p:POINTS) record(st,p);
@@ -67,7 +67,7 @@ public final class ReleaseHarness extends Instrumentation {
                 verifyTimelineStorage();
                 try(SQLiteOpenHelper st=open()){
                     save(st,"polish");
-                    require(st.getReadableDatabase().getVersion()==("seed64".equals(mode)?8:7),"prior schema mismatch");
+                    require(st.getReadableDatabase().getVersion()==("seed65".equals(mode)?8:7),"prior schema mismatch");
                     require(fixture.edit().putString("polish_daily",dailyFingerprint(st)).commit(),"Snapshot failed");
                 }
                 require(ctx.getSharedPreferences("my_earth_recording_resume",Context.MODE_PRIVATE).edit()
@@ -101,10 +101,10 @@ public final class ReleaseHarness extends Instrumentation {
                 }
                 result.putString("stream","\nPASS: actual 0.10.54 historical and newly recorded daily area snapshot saved\n");
             } else if ("verifyPolish".equals(mode)) {
-                require("0.10.55".equals(version) || "0.10.56".equals(version) || "0.10.57".equals(version) || "0.10.58".equals(version) || "0.10.59".equals(version) || "0.10.65".equals(version),"direct upgrade version mismatch");
+                require("0.10.55".equals(version) || "0.10.56".equals(version) || "0.10.57".equals(version) || "0.10.58".equals(version) || "0.10.59".equals(version) || "0.10.66".equals(version),"direct upgrade version mismatch");
                 try(SQLiteOpenHelper st=open()){
                     check(st,"polish");
-                    require(st.getReadableDatabase().getVersion()==(("0.10.59".equals(version)||"0.10.65".equals(version))?8:7),"Unexpected additive timeline schema");
+                    require(st.getReadableDatabase().getVersion()==(("0.10.59".equals(version)||"0.10.66".equals(version))?8:7),"Unexpected additive timeline schema");
                     require(dailyFingerprint(st).equals(fixture.getString("polish_daily","")),"Daily area/null/segment history changed");
                 }
                 require("complete".equals(ctx.getSharedPreferences("my_earth_first_run",Context.MODE_PRIVATE)
@@ -120,16 +120,16 @@ public final class ReleaseHarness extends Instrumentation {
                 verifyResources();
                 result.putString("stream","\nPASS: actual signed upgrade history, distance, area, all daily contributions and segment boundaries, account settings and schema preserved\n");
             } else if ("verifyTimelineRestore".equals(mode)) {
-                require("0.10.65".equals(version),"restore fixture version mismatch");
+                require("0.10.66".equals(version),"restore fixture version mismatch");
                 verifyTimelineRestore();
                 result.putString("stream","\nPASS: restored real synthetic history into independent SQLite, duplicate retry preserved distance, map and live baseline unchanged\n");
             } else if ("previewKo".equals(mode) || "previewEn".equals(mode)) {
-                require("0.10.65".equals(version),"preview version mismatch");
+                require("0.10.66".equals(version),"preview version mismatch");
                 require(ctx.getSharedPreferences("app_settings",Context.MODE_PRIVATE).edit()
                     .putString("app_language","previewKo".equals(mode)?"ko":"en").commit(),"Test language switch failed");
                 result.putString("stream","\nPASS: isolated preview language preference set\n");
             } else if ("verifyFreshSkip".equals(mode)) {
-                require("0.10.65".equals(version),"fresh version mismatch");
+                require("0.10.66".equals(version),"fresh version mismatch");
                 require("complete".equals(ctx.getSharedPreferences("my_earth_first_run",Context.MODE_PRIVATE)
                     .getString("setup_state_v1","")), "Skipped setup must be persisted");
                 require(!ctx.getSharedPreferences("my_earth_recording_resume",Context.MODE_PRIVATE)
@@ -142,7 +142,7 @@ public final class ReleaseHarness extends Instrumentation {
                     .getBoolean("location_disclosure_accepted_v1",false), "Skipped location was consented");
                 result.putString("stream","\nPASS: all skipped setup options remain off; setup completion persists\n");
             } else if ("verifyDenied".equals(mode)) {
-                require("0.10.65".equals(version),"denied version mismatch");
+                require("0.10.66".equals(version),"denied version mismatch");
                 require(!ctx.getSharedPreferences("my_earth_recording_resume",Context.MODE_PRIVATE)
                     .getBoolean("boot_resume_opt_in_v1",false),"Denied permission enabled auto-resume without consent");
                 require(!ctx.getSharedPreferences("my_earth_recording_resume",Context.MODE_PRIVATE)
@@ -151,7 +151,7 @@ public final class ReleaseHarness extends Instrumentation {
                     "Denied location was unexpectedly granted");
                 result.putString("stream","\nPASS: denied location leaves reboot opt-in and recording off\n");
             } else if ("verifyFreshSetup".equals(mode)) {
-                require("0.10.65".equals(version),"fresh setup version mismatch");
+                require("0.10.66".equals(version),"fresh setup version mismatch");
                 require("complete".equals(ctx.getSharedPreferences("my_earth_first_run",Context.MODE_PRIVATE)
                     .getString("setup_state_v1","")), "Setup completion missing");
                 require(ctx.getSharedPreferences("my_earth_recording_resume",Context.MODE_PRIVATE)
@@ -168,15 +168,15 @@ public final class ReleaseHarness extends Instrumentation {
                     == PackageManager.PERMISSION_GRANTED,"Background permission missing");
                 result.putString("stream","\nPASS: actual onboarding permissions and explicit consent persisted without starting recording\n");
             } else if ("verifyDepartureAnchor".equals(mode)) {
-                require("0.10.65".equals(version),"anchor storage version mismatch");
+                require("0.10.66".equals(version),"anchor storage version mismatch");
                 verifyDepartureAnchor();
                 result.putString("stream","\nPASS: actual SQLite measured parking anchor adds zero distance/area; departure adds only observed new leg\n");
             } else if ("verifyParkingRoute".equals(mode)) {
-                require("0.10.65".equals(version),"parking route version mismatch");
+                require("0.10.66".equals(version),"parking route version mismatch");
                 verifyParkingRoute();
                 result.putString("stream","\nPASS: actual five-minute parking departure anchor persisted with zero area and first new leg\n");
             } else if ("verifyUpdateFix".equals(mode)) {
-                require("0.10.65".equals(version),"live update test version mismatch");
+                require("0.10.66".equals(version),"live update test version mismatch");
                 try (SQLiteOpenHelper st = open()) {
                     try (Cursor c=st.getReadableDatabase().rawQuery("SELECT COUNT(*) FROM points WHERE lat BETWEEN 36.25019 AND 36.25081 AND lon BETWEEN 128.47019 AND 128.47081",null)) {
                         require(c.moveToFirst() && c.getInt(0)>=2,"Fewer than two fresh fixes persisted after package replacement");
@@ -187,7 +187,7 @@ public final class ReleaseHarness extends Instrumentation {
                 require(pref.getBoolean("boot_resume_opt_in_v1",false),"Opt-in lost");
                 result.putString("stream","\nPASS: real upgrade persisted new GPS fix and explicit stop\n");
             } else if ("verifyRebootFix".equals(mode)) {
-                require("0.10.65".equals(version),"reboot test version mismatch");
+                require("0.10.66".equals(version),"reboot test version mismatch");
                 verifyRebootFix();
                 result.putString("stream","\nPASS: fresh GPS fix persisted after real reboot; stopped recording intent is false\n");
             } else throw new IllegalArgumentException("Unknown mode "+mode);
@@ -466,5 +466,6 @@ public final class ReleaseHarness extends Instrumentation {
         require(rings!=null&&rings.size()==3,"Expected exterior, hole and standalone cell, got "+(rings==null?"null":rings.size()));
     }
 }
+
 
 
