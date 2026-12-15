@@ -211,20 +211,27 @@ internal object LaunchIntro {
             host.removeView(screen)
             if (!activity.isFinishing && !activity.isDestroyed) after()
         }
-        // Start timing after layout, not before the first visible frame.
-        screen.post {
-            if (!screen.isAttachedToWindow) return@post
-            val wide = screen.width.toFloat() / screen.height.coerceAtLeast(1) > .74f
-            art.scaleType = if (wide) ImageView.ScaleType.FIT_CENTER else ImageView.ScaleType.CENTER_CROP
-            copy.translationY = screen.height * .21f
-            screen.postDelayed({
-                if (!screen.isAttachedToWindow || activity.isFinishing || activity.isDestroyed) {
-                    finish()
-                } else {
-                    screen.animate().alpha(0f).setDuration(FADE_MS).withEndAction { finish() }.start()
+        // Set the final art crop and text position BEFORE the first rendered frame.
+        // Keep the visible hold independent of the Android starting-window animation.
+        screen.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                if (screen.width <= 0 || screen.height <= 0) return true
+                screen.viewTreeObserver.removeOnPreDrawListener(this)
+                val wide = screen.width.toFloat() / screen.height > .74f
+                art.scaleType = if (wide) ImageView.ScaleType.FIT_CENTER else ImageView.ScaleType.CENTER_CROP
+                copy.translationY = screen.height * .21f
+                screen.postOnAnimation {
+                    screen.postDelayed({
+                        if (!screen.isAttachedToWindow || activity.isFinishing || activity.isDestroyed) {
+                            finish()
+                        } else {
+                            screen.animate().alpha(0f).setDuration(FADE_MS).withEndAction { finish() }.start()
+                        }
+                    }, HOLD_MS)
                 }
-            }, HOLD_MS)
-        }
+                return true
+            }
+        })
     }
 }
 
@@ -563,7 +570,7 @@ transparent.write_text("""<vector xmlns:android="http://schemas.android.com/apk/
 runtime_theme = ("android.R.style." if original_theme.startswith("@android:") else "R.style.") + original_theme.split("/")[-1].replace(".", "_")
 m = main.read_text(encoding="utf-8")
 m = once(m, "        super.onCreate(savedInstanceState)",
-         "        setTheme(" + runtime_theme + ")\n        super.onCreate(savedInstanceState)")
+         "        setTheme(" + runtime_theme + ")\n        super.onCreate(savedInstanceState)\n"\n         "        if (android.os.Build.VERSION.SDK_INT >= 31) {\n"\n         "            splashScreen.setOnExitAnimationListener { it.remove() }\n"\n         "        }")
 main.write_text(m, encoding="utf-8")
 print("Launch window uses transparent emblem; restored runtime theme:", original_theme)
 
