@@ -33,6 +33,7 @@ jobs:
           npm install --prefix firebase --no-audit --no-fund
           npx --prefix firebase firebase emulators:exec --only auth,firestore --project demo-earth-unlock "cd firebase && node --test --test-concurrency=1 firestore.rules.test.mjs account-deletion.emulator.test.mjs"
   build:
+    needs: firebase-rules
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -501,4 +502,86 @@ jobs:
           path: |
             *-1068-upgrade*.png
           if-no-files-found: ignore
+          retention-days: 30
+      - name: Build internal-test AAB from the exact validated candidate source
+        working-directory: source
+        run: gradle --no-daemon :app:bundleRelease
+      - name: Confirm release APK was not changed after the upgrade regression
+        run: cmp candidate-1068/app-release.apk source/app/build/outputs/apk/release/app-release.apk
+      - name: Verify full offline Apache licence is bundled in both release packages
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          license = Path('patches/apache-2.0.txt').read_bytes()
+          for file in ['source/app/build/outputs/apk/release/app-release.apk','source/app/build/outputs/bundle/release/app-release.aab']:
+              with ZipFile(file) as z:
+                  assert any(z.read(n)==license for n in z.namelist() if z.getinfo(n).file_size==len(license)), file
+                  print('PASS: complete Apache licence packaged:',file)
+          PY
+      - name: Verify signed release APK
+        working-directory: source
+        run: |
+          APK=app/build/outputs/apk/release/app-release.apk
+          test -s "$APK"
+          ls -lh "$APK"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
+          test -n "$APKSIGNER"
+          "$APKSIGNER" verify --print-certs "$APK" | tee /tmp/apk-cert.txt
+          grep -iF 'b7ab8377a9fed09f6aaff0e5fff101686753d2130f91e1c7919de2e2ac8cab8a' /tmp/apk-cert.txt
+      - name: Verify Play Store Android App Bundle and actual R8 output
+        working-directory: source
+        run: |
+          set -euo pipefail
+          AAB=app/build/outputs/bundle/release/app-release.aab
+          test -s "$AAB"
+          ls -lh "$AAB"
+          test -s app/build/outputs/mapping/release/mapping.txt
+          python - <<'PY'
+          import json, zipfile
+          with zipfile.ZipFile("app/build/outputs/bundle/release/app-release.aab") as z:
+              dex = sum(e.file_size for e in z.infolist() if e.filename.startswith("base/dex/") and e.filename.endswith(".dex"))
+              baseline = 15822760
+              print(f"DEX_BASELINE_BYTES={baseline}")
+              print(f"DEX_RELEASE_BYTES={dex}")
+              print(f"DEX_SIZE_REDUCTION_PERCENT={(1-dex/baseline)*100:.2f}")
+              assert dex < baseline, "Optimized DEX must be smaller than v0.10.50"
+              meta = "BUNDLE-METADATA/com.android.tools/r8.json"
+              assert meta in z.namelist(), "R8 metadata missing: do not deliver"
+              print("R8_METADATA=" + json.dumps(json.loads(z.read(meta)), separators=(",", ":")))
+              assert any("mapping.txt" in e.filename or "proguard.map" in e.filename for e in z.infolist()), "Deobfuscation mapping missing"
+          PY
+      - name: Verify bundle signature and assemble sanitized complete source archive
+        run: |
+          set -euo pipefail
+          AAB=source/app/build/outputs/bundle/release/app-release.aab
+          jarsigner -verify "$AAB"
+          keytool -printcert -jarfile "$AAB" | tr -d ':' | grep -iF 'b7ab8377a9fed09f6aaff0e5fff101686753d2130f91e1c7919de2e2ac8cab8a'
+          mkdir -p deliverables
+          python patches/package_v1068_source.py source deliverables/MY-EARTH-v0.10.68-source.zip
+          cp candidate-1068/app-release.apk deliverables/MY-EARTH-v0.10.68-121.apk
+          cp "$AAB" deliverables/MY-EARTH-v0.10.68-121.aab
+          (cd deliverables && sha256sum *.apk *.aab *.zip > SHA256SUMS.txt)
+      - name: Upload gated internal-test APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MY-EARTH-1068-internal-test-APK
+          path: deliverables/MY-EARTH-v0.10.68-121.apk
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload gated internal-test AAB
+        uses: actions/upload-artifact@v4
+        with:
+          name: MY-EARTH-1068-internal-test-AAB
+          path: deliverables/MY-EARTH-v0.10.68-121.aab
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload gated source archive and checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: MY-EARTH-1068-source-and-checksums
+          path: |
+            deliverables/MY-EARTH-v0.10.68-source.zip
+            deliverables/SHA256SUMS.txt
+          if-no-files-found: error
           retention-days: 30
