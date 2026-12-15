@@ -377,7 +377,7 @@ for folder, labels in [
 # the calendar has a recent-record section, and the route card has measured stats.
 main = pkg / "MainActivity.kt"
 m = main.read_text(encoding="utf-8")
-m = section(m, "val timelineButton = Button(this)", "val recordActionButton = Button(this)", lambda x: palette(x, [
+m = section(m, "val timelineButton = Button(this)", "recordActionButton = Button(this)", lambda x: palette(x, [
     ("text = getString(R.string.timeline_title)", "text = getString(R.string.design_today)"),
     ("contentDescription = getString(R.string.timeline_title)", "contentDescription = getString(R.string.design_today)"),
     ("startActivity(Intent(this@MainActivity, TimelineActivity::class.java))", 'startActivity(Intent(this@MainActivity, TimelineActivity::class.java).putExtra("design_today", true))'),
