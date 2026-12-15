@@ -410,3 +410,93 @@ jobs:
             echo "::error::Approved artwork still missing; compilation is not visual verification or release approval."
             exit 1
           fi
+      - name: Prepare actual 68 signed candidate and version-specific regression harness
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          for p in [Path('source/app/build.gradle.kts'),Path('source/scripts/verify-v1061-continuity.py'),Path('source/scripts/verify-play-release-policy.py')]:
+              s=p.read_text()
+              assert 'versionCode = 120' in s and 'versionName = "0.10.67"' in s
+              p.write_text(s.replace('versionCode = 120','versionCode = 121').replace('versionName = "0.10.67"','versionName = "0.10.68"'))
+          original=Path('patches/platform-harness/ReleaseHarness.java').read_text()
+          h=original.replace('"seed66"','"seed67"').replace('"0.10.66"','"0.10.67"')
+          h=h.replace('"0.10.67".equals(version)','"0.10.68".equals(version)')
+          assert '"seed67".equals(mode)?"0.10.67"' in h
+          assert '"0.10.68".equals(version)' in h
+          Path('upgrade-harness').mkdir(exist_ok=True)
+          Path('upgrade-harness/ReleaseHarness.java').write_text(h)
+          script=Path('patches/platform-harness/quiet-zoom.sh').read_text()
+          script=script.replace('previous-1066','previous-1067').replace('candidate-1067','candidate-1068')
+          script=script.replace('seed66','seed67').replace('0.10.67','0.10.68').replace('0.10.66','0.10.67')
+          script=script.replace('1067-zoom','1068-upgrade-zoom').replace('1067.png','1068-upgrade.png')
+          script=script.replace('My footsteps','Today')
+          old='ui_find content-desc "Today" tap\nui_find text "Monthly total" check'
+          assert old in script
+          script=script.replace(old,'ui_find content-desc "Today" tap\nui_find text "Calendar" tap\nui_find text "Monthly total" check')
+          Path('upgrade-harness/upgrade.sh').write_text(script)
+          PY
+      - name: Recheck 68 candidate policy and compile signed APK
+        working-directory: source
+        run: |
+          python scripts/verify-v1061-continuity.py
+          python scripts/verify-play-release-policy.py
+          gradle --no-daemon :app:testDebugUnitTest :app:assembleRelease
+      - name: Download actual signed v0.10.67 APK for direct upgrade
+        uses: actions/download-artifact@v4
+        with:
+          name: MY-EARTH-signed-APK
+          run-id: 49465954264
+          github-token: ${{ github.token }}
+          path: previous-1067
+      - name: Stage isolated signed 68 APK and verify matching certificate
+        run: |
+          mkdir -p candidate-1068
+          cp source/app/build/outputs/apk/release/app-release.apk candidate-1068/app-release.apk
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
+          for apk in previous-1067/app-release.apk candidate-1068/app-release.apk; do
+            "$APKSIGNER" verify --print-certs "$apk" | tee /tmp/upgrade-cert.txt
+            grep -iF 'b7ab8377a9fed09f6aaff0e5fff101686753d2130f91e1c7919de2e2ac8cab8a' /tmp/upgrade-cert.txt
+          done
+
+      - name: Compile isolated Android platform-only regression harness
+        env:
+          ANDROID_SIGNING_BUNDLE: ${{ secrets.ANDROID_SIGNING_BUNDLE }}
+        run: |
+          set -euo pipefail
+          sdkmanager "platforms;android-36" "build-tools;36.0.0"
+          export BT="$ANDROID_HOME/build-tools/36.0.0"
+          export AJ="$ANDROID_HOME/platforms/android-36/android.jar"
+          mkdir -p harness-classes harness-dex
+          javac --release 8 -cp "$AJ" -d harness-classes upgrade-harness/ReleaseHarness.java
+          "$BT/d8" --lib "$AJ" --min-api 26 --output harness-dex $(find harness-classes -name '*.class')
+          "$BT/aapt2" link -I "$AJ" --manifest patches/platform-harness/AndroidManifest.xml -o unsigned-harness.apk
+          (cd harness-dex && zip -q ../unsigned-harness.apk classes.dex)
+          "$BT/zipalign" -f 4 unsigned-harness.apk aligned-harness.apk
+          python3 - <<'PY'
+          import os,base64,subprocess,tempfile
+          from pathlib import Path
+          values=dict(line.split('=',1) for line in os.environ['ANDROID_SIGNING_BUNDLE'].splitlines() if '=' in line)
+          values={k.strip():v.strip() for k,v in values.items()}
+          with tempfile.TemporaryDirectory() as tmp:
+              key=Path(tmp)/'upload-key.jks'
+              key.write_bytes(base64.b64decode(values['keystoreBase64'],validate=True))
+              key.chmod(0o600)
+              env=dict(os.environ, HARNESS_STORE_PW=values['storePassword'], HARNESS_KEY_PW=values['keyPassword'])
+              subprocess.run([os.environ['BT']+'/apksigner','sign','--ks',str(key),'--ks-key-alias',values['keyAlias'],'--ks-pass','env:HARNESS_STORE_PW','--key-pass','env:HARNESS_KEY_PW','--out','platform-test.apk','aligned-harness.apk'],env=env,check=True)
+          PY
+          "$BT/apksigner" verify platform-test.apk
+          "$BT/apksigner" verify candidate-1068/app-release.apk
+          "$BT/apksigner" verify previous-1067/app-release.apk
+          echo 'Isolated platform harness compiled and signed'
+      - name: Check signed 67-to-68 upgrade, GPS continuity and data preservation
+        timeout-minutes: 40
+        run: bash upgrade-harness/upgrade.sh
+      - name: Upload signed-upgrade test screenshots (no APK or AAB)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MY-EARTH-1068-upgrade-evidence
+          path: |
+            *-1068-upgrade*.png
+          if-no-files-found: ignore
+          retention-days: 30
