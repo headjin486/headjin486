@@ -372,6 +372,13 @@ jobs:
           assert attrs['android:windowSplashScreenAnimatedIcon']=='@drawable/intro_transparent_icon'
           assert attrs['android:windowSplashScreenBackground']=='#031124'
           assert attrs['android:windowSplashScreenIconBackgroundColor']=='#00000000'
+          for folder in ['values','values-v31']:
+              style=ET.parse(p/'res'/folder/'intro_starting_theme.xml').getroot().find('style')
+              options={item.get('name'):item.text for item in style.findall('item')}
+              assert options['android:windowDisablePreview']=='true'
+              assert options['android:windowShowWallpaper']=='true'
+              assert options['android:windowBackground']=='@android:color/transparent'
+              assert options.get('android:windowIsTranslucent','false')=='false'
           vector=ET.parse(p/'res/drawable/intro_transparent_icon.xml').getroot()
           assert all(x.get(ns+'fillColor')=='#00000000' for x in vector.findall('path'))
           assert 'setTheme(' in main
@@ -397,6 +404,32 @@ jobs:
         if: ${{ hashFiles('.missing-approved-art') == '' }}
         timeout-minutes: 30
         run: bash patches/platform-harness/design-5-1-visual.sh
+      - name: Check recorded cold launches for separate solid navy loading frames
+        if: ${{ hashFiles('.missing-approved-art') == '' }}
+        run: |
+          command -v ffmpeg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y ffmpeg; }
+          python - <<'PY'
+          import subprocess
+          from pathlib import Path
+          # Sample 10 frames per second. Exclude the system bars and edges.
+          # The approved art contains a bright detailed globe, unlike a solid
+          # #031124 preview. Keep the videos even when this check fails.
+          for path in [Path('visual-1068/intro.mp4'), Path('visual-1068/intro-launcher.mp4')]:
+              assert path.is_file(), path
+              raw=subprocess.check_output(['ffmpeg','-v','error','-i',str(path),
+                  '-vf','fps=10,scale=64:96','-f','rawvideo','-pix_fmt','rgb24','-'])
+              frame_size=64*96*3
+              assert len(raw)>=frame_size*10 and len(raw)%frame_size==0
+              hits=[]
+              for k in range(len(raw)//frame_size):
+                  data=raw[k*frame_size:(k+1)*frame_size]
+                  pixels=[data[3*(y*64+x):3*(y*64+x)+3] for y in range(12,84) for x in range(4,60)]
+                  close=sum(all(abs(v-c)<=12 for v,c in zip(rgb,(3,17,36))) for rgb in pixels)
+                  if close/len(pixels)>=0.95:
+                      hits.append(k/10)
+              print(str(path), 'solid-navy frame times (s):', hits)
+              assert not hits, 'Separate navy loading screen detected; inspect actual recording'
+          PY
       - name: Upload visual comparison evidence
         if: always()
         uses: actions/upload-artifact@v4
