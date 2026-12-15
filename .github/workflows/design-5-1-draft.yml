@@ -268,13 +268,18 @@ jobs:
         run: python patches/apply_v1066_continuity.py source
       - name: Apply v0.10.67 approved launcher icon
         run: python patches/apply_v1067_icon.py source
-      - name: Verify packaged 5-1 launch artwork
+      - name: Check actual artwork or isolate compile-only fixture
         run: |
-          test -s assets/my_earth_launch_artwork.webp
           python - <<'PY'
           from PIL import Image
           from pathlib import Path
           p = Path('assets/my_earth_launch_artwork.webp')
+          if not p.exists():
+              # Ephemeral fixture exclusively for code compilation in CI.
+              # Never uploaded, never a release APK/AAB, never a visual approval.
+              Path('.missing-approved-art').touch()
+              Image.new('RGB',(900,1599),(3,17,36)).save(p,'WEBP')
+              print('::warning::Compile-only fixture; exact approved artwork is missing.')
           with Image.open(p) as im:
               assert im.format == 'WEBP' and im.width >= 900 and im.height >= 1500
               im.verify()
@@ -343,3 +348,10 @@ jobs:
       - name: Compile and unit-test draft only (no release artifacts)
         working-directory: source
         run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
+      - name: Reject visual approval if actual image was absent
+        if: always()
+        run: |
+          if test -f .missing-approved-art; then
+            echo "::error::Approved artwork still missing; compilation is not visual verification or release approval."
+            exit 1
+          fi
