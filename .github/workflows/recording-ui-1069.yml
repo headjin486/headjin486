@@ -6,6 +6,7 @@ on:
     paths:
       - 'patches/apply_v1069_recording_ui.py'
       - 'patches/platform-harness/recording-ui-1069.sh'
+      - 'patches/package_v1069_source.py'
       - '.github/workflows/recording-ui-1069.yml'
   workflow_dispatch:
 
@@ -483,6 +484,32 @@ jobs:
       - name: Actual Android UI and reboot smoke tests
         timeout-minutes: 35
         run: bash patches/platform-harness/recording-ui-1069.sh
+      - name: Check recorded cold launches for separate solid navy loading frames
+        if: ${{ hashFiles('.missing-approved-art') == '' }}
+        run: |
+          command -v ffmpeg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y ffmpeg; }
+          python - <<'PY'
+          import subprocess
+          from pathlib import Path
+          # Sample 10 frames per second. Exclude the system bars and edges.
+          # The approved art contains a bright detailed globe, unlike a solid
+          # #031124 preview. Keep the videos even when this check fails.
+          for path in [Path('visual-1069/intro.mp4'), Path('visual-1069/intro-launcher.mp4')]:
+              assert path.is_file(), path
+              raw=subprocess.check_output(['ffmpeg','-v','error','-i',str(path),
+                  '-vf','fps=10,scale=64:96','-f','rawvideo','-pix_fmt','rgb24','-'])
+              frame_size=64*96*3
+              assert len(raw)>=frame_size*10 and len(raw)%frame_size==0
+              hits=[]
+              for k in range(len(raw)//frame_size):
+                  data=raw[k*frame_size:(k+1)*frame_size]
+                  pixels=[data[3*(y*64+x):3*(y*64+x)+3] for y in range(12,84) for x in range(4,60)]
+                  close=sum(all(abs(v-c)<=12 for v,c in zip(rgb,(3,17,36))) for rgb in pixels)
+                  if close/len(pixels)>=0.95:
+                      hits.append(k/10)
+              print(str(path), 'solid-navy frame times (s):', hits)
+              assert not hits, 'Separate navy loading screen detected; inspect actual recording'
+          PY
       - name: Upload actual UI evidence only
         if: always()
         uses: actions/upload-artifact@v4
@@ -490,4 +517,178 @@ jobs:
           name: MY-EARTH-1069-actual-UI
           path: visual-1069/
           if-no-files-found: ignore
+          retention-days: 30
+      - name: Prepare signed 69 candidate regression harness
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          for p in [Path('source/scripts/verify-v1061-continuity.py'),Path('source/scripts/verify-play-release-policy.py')]:
+              s=p.read_text()
+              assert 'versionCode = 120' in s and 'versionName = "0.10.67"' in s
+              p.write_text(s.replace('versionCode = 120','versionCode = 122').replace('versionName = "0.10.67"','versionName = "0.10.69"'))
+          h=Path('patches/platform-harness/ReleaseHarness.java').read_text()
+          h=h.replace('"0.10.67".equals(version)','"0.10.69".equals(version)')
+          h=h.replace('"seed66"','"seed68"').replace('"0.10.66"','"0.10.68"')
+          assert '"seed68".equals(mode)?"0.10.68"' in h
+          assert '"0.10.69".equals(version)' in h
+          Path('upgrade-harness').mkdir(exist_ok=True)
+          Path('upgrade-harness/ReleaseHarness.java').write_text(h)
+          script=Path('patches/platform-harness/quiet-zoom.sh').read_text()
+          script=script.replace('previous-1066','previous-1068').replace('candidate-1067','candidate-1069')
+          script=script.replace('seed66','seed68').replace('0.10.67','0.10.69').replace('0.10.66','0.10.68')
+          script=script.replace('1067-zoom','1069-upgrade-zoom').replace('1067.png','1069-upgrade.png')
+          script=script.replace('My footsteps','Today')
+          old='ui_find content-desc "Today" tap\nui_find text "Monthly total" check'
+          assert old in script
+          script=script.replace(old,'ui_find content-desc "Today" tap\nui_find text "Calendar" tap\nui_find text "Monthly total" check')
+          script=script.replace('old-1066','old-1068').replace('direct-upgrade-1066','direct-upgrade-1068').replace('dashboard-1067-wide-zoom','dashboard-1069-upgrade-wide-zoom')
+          Path('upgrade-harness/upgrade.sh').write_text(script)
+          PY
+      - name: Recheck 69 candidate policy and compile signed APK
+        working-directory: source
+        run: |
+          python scripts/verify-v1061-continuity.py
+          python scripts/verify-play-release-policy.py
+          gradle --no-daemon :app:testDebugUnitTest :app:assembleRelease
+      - name: Download actual signed v0.10.68 APK for direct upgrade
+        uses: actions/download-artifact@v4
+        with:
+          name: MY-EARTH-1068-internal-test-APK
+          run-id: 49541731996
+          github-token: ${{ github.token }}
+          path: previous-1068
+      - name: Stage isolated signed 69 APK and verify matching certificate
+        run: |
+          mv previous-1068/MY-EARTH-v0.10.68-121.apk previous-1068/app-release.apk
+          mkdir -p candidate-1069
+          cp source/app/build/outputs/apk/release/app-release.apk candidate-1069/app-release.apk
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
+          for apk in previous-1068/app-release.apk candidate-1069/app-release.apk; do
+            "$APKSIGNER" verify --print-certs "$apk" | tee /tmp/upgrade-cert.txt
+            grep -iF 'b7ab8377a9fed09f6aaff0e5fff101686753d2130f91e1c7919de2e2ac8cab8a' /tmp/upgrade-cert.txt
+          done
+
+      - name: Compile isolated Android platform-only regression harness
+        env:
+          ANDROID_SIGNING_BUNDLE: ${{ secrets.ANDROID_SIGNING_BUNDLE }}
+        run: |
+          set -euo pipefail
+          sdkmanager "platforms;android-36" "build-tools;36.0.0"
+          export BT="$ANDROID_HOME/build-tools/36.0.0"
+          export AJ="$ANDROID_HOME/platforms/android-36/android.jar"
+          mkdir -p harness-classes harness-dex
+          javac --release 8 -cp "$AJ" -d harness-classes upgrade-harness/ReleaseHarness.java
+          "$BT/d8" --lib "$AJ" --min-api 26 --output harness-dex $(find harness-classes -name '*.class')
+          "$BT/aapt2" link -I "$AJ" --manifest patches/platform-harness/AndroidManifest.xml -o unsigned-harness.apk
+          (cd harness-dex && zip -q ../unsigned-harness.apk classes.dex)
+          "$BT/zipalign" -f 4 unsigned-harness.apk aligned-harness.apk
+          python3 - <<'PY'
+          import os,base64,subprocess,tempfile
+          from pathlib import Path
+          values=dict(line.split('=',1) for line in os.environ['ANDROID_SIGNING_BUNDLE'].splitlines() if '=' in line)
+          values={k.strip():v.strip() for k,v in values.items()}
+          with tempfile.TemporaryDirectory() as tmp:
+              key=Path(tmp)/'upload-key.jks'
+              key.write_bytes(base64.b64decode(values['keystoreBase64'],validate=True))
+              key.chmod(0o600)
+              env=dict(os.environ, HARNESS_STORE_PW=values['storePassword'], HARNESS_KEY_PW=values['keyPassword'])
+              subprocess.run([os.environ['BT']+'/apksigner','sign','--ks',str(key),'--ks-key-alias',values['keyAlias'],'--ks-pass','env:HARNESS_STORE_PW','--key-pass','env:HARNESS_KEY_PW','--out','platform-test.apk','aligned-harness.apk'],env=env,check=True)
+          PY
+          "$BT/apksigner" verify platform-test.apk
+          "$BT/apksigner" verify candidate-1069/app-release.apk
+          "$BT/apksigner" verify previous-1068/app-release.apk
+          echo 'Isolated platform harness compiled and signed'
+      - name: Check signed 68-to-69 upgrade, GPS continuity and data preservation
+        timeout-minutes: 40
+        run: bash upgrade-harness/upgrade.sh
+      - name: Upload signed-upgrade test screenshots (no APK or AAB)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MY-EARTH-1069-upgrade-evidence
+          path: |
+            *-1069-upgrade*.png
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Build internal-test AAB from the exact validated candidate source
+        working-directory: source
+        run: gradle --no-daemon :app:bundleRelease
+      - name: Confirm release APK was not changed after the upgrade regression
+        run: cmp candidate-1069/app-release.apk source/app/build/outputs/apk/release/app-release.apk
+      - name: Verify full offline Apache licence is bundled in both release packages
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          license = Path('patches/apache-2.0.txt').read_bytes()
+          for file in ['source/app/build/outputs/apk/release/app-release.apk','source/app/build/outputs/bundle/release/app-release.aab']:
+              with ZipFile(file) as z:
+                  assert any(z.read(n)==license for n in z.namelist() if z.getinfo(n).file_size==len(license)), file
+                  print('PASS: complete Apache licence packaged:',file)
+          PY
+      - name: Verify signed release APK
+        working-directory: source
+        run: |
+          APK=app/build/outputs/apk/release/app-release.apk
+          test -s "$APK"
+          ls -lh "$APK"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
+          test -n "$APKSIGNER"
+          "$APKSIGNER" verify --print-certs "$APK" | tee /tmp/apk-cert.txt
+          grep -iF 'b7ab8377a9fed09f6aaff0e5fff101686753d2130f91e1c7919de2e2ac8cab8a' /tmp/apk-cert.txt
+      - name: Verify Play Store Android App Bundle and actual R8 output
+        working-directory: source
+        run: |
+          set -euo pipefail
+          AAB=app/build/outputs/bundle/release/app-release.aab
+          test -s "$AAB"
+          ls -lh "$AAB"
+          test -s app/build/outputs/mapping/release/mapping.txt
+          python - <<'PY'
+          import json, zipfile
+          with zipfile.ZipFile("app/build/outputs/bundle/release/app-release.aab") as z:
+              dex = sum(e.file_size for e in z.infolist() if e.filename.startswith("base/dex/") and e.filename.endswith(".dex"))
+              baseline = 15822760
+              print(f"DEX_BASELINE_BYTES={baseline}")
+              print(f"DEX_RELEASE_BYTES={dex}")
+              print(f"DEX_SIZE_REDUCTION_PERCENT={(1-dex/baseline)*100:.2f}")
+              assert dex < baseline, "Optimized DEX must be smaller than v0.10.50"
+              meta = "BUNDLE-METADATA/com.android.tools/r8.json"
+              assert meta in z.namelist(), "R8 metadata missing: do not deliver"
+              print("R8_METADATA=" + json.dumps(json.loads(z.read(meta)), separators=(",", ":")))
+              assert any("mapping.txt" in e.filename or "proguard.map" in e.filename for e in z.infolist()), "Deobfuscation mapping missing"
+          PY
+      - name: Verify bundle signature and assemble sanitized complete source archive
+        run: |
+          set -euo pipefail
+          AAB=source/app/build/outputs/bundle/release/app-release.aab
+          jarsigner -verify "$AAB"
+          keytool -printcert -jarfile "$AAB" | tr -d ':' | grep -iF 'b7ab8377a9fed09f6aaff0e5fff101686753d2130f91e1c7919de2e2ac8cab8a'
+          mkdir -p deliverables
+          python patches/package_v1069_source.py source deliverables/MY-EARTH-v0.10.69-source.zip
+          cp candidate-1069/app-release.apk deliverables/MY-EARTH-v0.10.69-122.apk
+          cp "$AAB" deliverables/MY-EARTH-v0.10.69-122.aab
+          (cd deliverables && sha256sum *.apk *.aab *.zip > SHA256SUMS.txt)
+      - name: Upload gated internal-test APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MY-EARTH-1069-internal-test-APK
+          path: deliverables/MY-EARTH-v0.10.69-122.apk
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload gated internal-test AAB
+        uses: actions/upload-artifact@v4
+        with:
+          name: MY-EARTH-1069-internal-test-AAB
+          path: deliverables/MY-EARTH-v0.10.69-122.aab
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload gated source archive and checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: MY-EARTH-1069-source-and-checksums
+          path: |
+            deliverables/MY-EARTH-v0.10.69-source.zip
+            deliverables/SHA256SUMS.txt
+          if-no-files-found: error
           retention-days: 30
