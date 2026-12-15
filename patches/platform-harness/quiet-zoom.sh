@@ -137,7 +137,7 @@ sleep 3
 ui_find text "Open my map" tap
 ui_find text SmokeTest check
 adb install platform-test.apk
-run_platform_test seed65
+run_platform_test seed66
 adb install -r candidate-1067/app-release.apk
 sleep 6
 if adb shell dumpsys activity services "$PKG" | grep -F 'isForeground=true'; then

@@ -56,8 +56,8 @@ public final class ReleaseHarness extends Instrumentation {
                     .putBoolean("boot_resume_opt_in_v1",true).putBoolean("recording_requested",false).commit(),
                     "seed resume prefs failed");
                 result.putString("stream","\nPASS: old app baseline seeded and golden records saved\n");
-            } else if ("seed58".equals(mode) || "seed65".equals(mode)) {
-                require(("seed65".equals(mode)?"0.10.65":"0.10.58").equals(version),"direct seed version mismatch");
+            } else if ("seed58".equals(mode) || "seed65".equals(mode) || "seed66".equals(mode)) {
+                require(("seed66".equals(mode)?"0.10.66":"seed65".equals(mode)?"0.10.65":"0.10.58").equals(version),"direct seed version mismatch");
                 try(SQLiteOpenHelper st=open()){
                     require(stat(st,"count").intValue()==0,"seed must start empty");
                     for(double[] p:POINTS) record(st,p);
@@ -67,7 +67,7 @@ public final class ReleaseHarness extends Instrumentation {
                 verifyTimelineStorage();
                 try(SQLiteOpenHelper st=open()){
                     save(st,"polish");
-                    require(st.getReadableDatabase().getVersion()==("seed65".equals(mode)?8:7),"prior schema mismatch");
+                    require(st.getReadableDatabase().getVersion()==(("seed65".equals(mode)||"seed66".equals(mode))?8:7),"prior schema mismatch");
                     require(fixture.edit().putString("polish_daily",dailyFingerprint(st)).commit(),"Snapshot failed");
                 }
                 require(ctx.getSharedPreferences("my_earth_recording_resume",Context.MODE_PRIVATE).edit()

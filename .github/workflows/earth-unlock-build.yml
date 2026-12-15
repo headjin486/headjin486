@@ -5,6 +5,9 @@ on:
     branches: [my-earth-v1067-icon]
     paths:
       - 'assets/my-earth-v1067-icon.png'
+      - 'patches/platform-harness/**'
+      - '.github/workflows/earth-unlock-build.yml'
+      - 'patches/apply_v1067_icon.py'
   workflow_dispatch:
 
 permissions:
