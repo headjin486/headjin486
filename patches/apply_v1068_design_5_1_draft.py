@@ -4,7 +4,9 @@ Apply after apply_v1067_icon.py. Deliberately does not bump release version.
 """
 from pathlib import Path
 import hashlib
+import shutil
 import sys
+from PIL import Image
 
 root = Path(sys.argv[1]).resolve()
 base = root / "app/src/main"
@@ -13,12 +15,22 @@ allowed = {
     "java/com/earthunlock/app/MainActivity.kt",
     "java/com/earthunlock/app/BrandDialog.kt",
     "java/com/earthunlock/app/LaunchIntro.kt",
+    "res/drawable-nodpi/my_earth_launch_artwork.webp",
     *("res/" + d + "/strings.xml" for d in ("values", "values-ko", "values-ja")),
 }
 def protected():
     return {str(p.relative_to(base)): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in base.rglob("*") if p.is_file() and str(p.relative_to(base)) not in allowed}
 before = protected()
+# Approved 5-1 art is a packaged asset, never a network download or vector fallback.
+art = Path(__file__).resolve().parent.parent / "assets/my_earth_launch_artwork.webp"
+assert art.is_file(), "Missing 5-1 launch art; do not build a substitute"
+with Image.open(art) as image:
+    assert image.format == "WEBP" and image.width >= 900 and image.height >= 1500
+assert art.stat().st_size <= 256 * 1024
+dest = base / "res/drawable-nodpi/my_earth_launch_artwork.webp"
+dest.parent.mkdir(parents=True, exist_ok=True)
+shutil.copyfile(art, dest)
 
 def once(s, old, new):
     assert s.count(old) == 1, "Expected one source anchor: " + old[:120]
@@ -131,12 +143,13 @@ intro.write_text("""package com.earthunlock.app
 
 import android.app.Activity
 import android.content.Context
-import android.graphics.*
-import android.graphics.drawable.GradientDrawable
+import android.graphics.Color
+import android.graphics.Typeface
 import android.view.Gravity
 import android.view.View
 import android.view.accessibility.AccessibilityManager
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 
@@ -155,14 +168,18 @@ internal object LaunchIntro {
             return
         }
         val screen = FrameLayout(activity).apply {
-            background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(0xff031124.toInt(), 0xff061d3c.toInt(), 0xff092d53.toInt()))
+            setBackgroundColor(0xff031124.toInt())
             isClickable = true
             isFocusable = true
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             elevation = dp(activity, 32).toFloat()
         }
-        screen.addView(EarthArtwork(activity), FrameLayout.LayoutParams(-1, -1))
+        val art = ImageView(activity).apply {
+            setImageResource(R.drawable.my_earth_launch_artwork)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        screen.addView(art, FrameLayout.LayoutParams(-1, -1))
         val copy = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -190,7 +207,9 @@ internal object LaunchIntro {
         // Start timing after layout, not before the first visible frame.
         screen.post {
             if (!screen.isAttachedToWindow) return@post
-            copy.translationY = screen.height * .19f
+            val wide = screen.width.toFloat() / screen.height.coerceAtLeast(1) > .74f
+            art.scaleType = if (wide) ImageView.ScaleType.FIT_CENTER else ImageView.ScaleType.CENTER_CROP
+            copy.translationY = screen.height * .21f
             screen.postDelayed({
                 if (!screen.isAttachedToWindow || activity.isFinishing || activity.isDestroyed) {
                     finish()
@@ -202,69 +221,6 @@ internal object LaunchIntro {
     }
 }
 
-/** Static decorative globe and route; not a map or actual user location. */
-private class EarthArtwork(context: Context) : View(context) {
-    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val route = Path()
-    override fun onDraw(c: Canvas) {
-        super.onDraw(c)
-        val w = width.toFloat()
-        val h = height.toFloat()
-        if (w <= 0 || h <= 0) return
-        val cx = w * .5f
-        val cy = h * .92f
-        val r = minOf(w * .88f, h * .53f)
-        p.shader = null
-        p.style = Paint.Style.FILL
-        p.color = 0x90d3efff.toInt()
-        for (i in 0 until 36) {
-            val x = ((i * 149 + 37) % 997) / 997f * w
-            val y = ((i * 211 + 53) % 991) / 991f * h * .62f
-            c.drawCircle(x, y, if (i % 7 == 0) 1.8f else .9f, p)
-        }
-        p.shader = RadialGradient(cx, cy, r * 1.16f,
-            intArrayOf(0x001177bb, 0x0066bbff, 0x7556c9ff, 0x001177bb),
-            floatArrayOf(0f, .78f, .88f, 1f), Shader.TileMode.CLAMP)
-        c.drawCircle(cx, cy, r * 1.16f, p)
-        p.shader = RadialGradient(cx - r * .3f, cy - r * .6f, r * 1.5f,
-            intArrayOf(0xff2679aa.toInt(), 0xff104b75.toInt(), 0xff041526.toInt()),
-            null, Shader.TileMode.CLAMP)
-        c.drawCircle(cx, cy, r, p)
-        p.shader = null
-        c.save()
-        val disc = Path().apply { addCircle(cx, cy, r, Path.Direction.CW) }
-        c.clipPath(disc)
-        p.color = 0x3554bbd7
-        p.style = Paint.Style.STROKE
-        p.strokeWidth = 1.2f
-        for (i in -2..2) {
-            c.drawOval(cx-r, cy-r*.26f+i*r*.29f, cx+r, cy+r*.26f+i*r*.29f, p)
-            val k = .18f + (i+2)*.17f
-            c.drawOval(cx-r*k, cy-r, cx+r*k, cy+r, p)
-        }
-        route.reset()
-        route.moveTo(cx-r*.76f, cy+r*.02f)
-        route.cubicTo(cx-r*.48f, cy-r*.05f, cx-r*.64f, cy-r*.28f, cx-r*.31f, cy-r*.29f)
-        route.cubicTo(cx-r*.05f, cy-r*.30f, cx-r*.30f, cy-r*.58f, cx+r*.04f, cy-r*.53f)
-        route.cubicTo(cx+r*.28f, cy-r*.49f, cx+r*.31f, cy-r*.70f, cx+r*.50f, cy-r*.70f)
-        p.strokeCap = Paint.Cap.ROUND
-        p.strokeJoin = Paint.Join.ROUND
-        p.color = 0x5556caff
-        p.strokeWidth = r*.035f
-        c.drawPath(route,p)
-        p.color = 0xff8df3ff.toInt()
-        p.strokeWidth = r*.011f
-        c.drawPath(route,p)
-        p.style = Paint.Style.FILL
-        c.drawCircle(cx+r*.50f, cy-r*.70f, r*.025f, p)
-        c.restore()
-        p.style = Paint.Style.STROKE
-        p.color = 0xff52bfff.toInt()
-        p.strokeWidth = r*.009f
-        c.drawCircle(cx,cy,r,p)
-        p.style = Paint.Style.FILL
-    }
-}
 """, encoding="utf-8")
 assert protected() == before, "Unrelated source changed"
 print("Draft 5-1 launch/dashboard/menu source applied. Version intentionally unchanged.")
