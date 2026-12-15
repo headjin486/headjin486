@@ -13,6 +13,10 @@ base = root / "app/src/main"
 pkg = base / "java/com/earthunlock/app"
 allowed = {
     "java/com/earthunlock/app/MainActivity.kt",
+    "AndroidManifest.xml",
+    "res/values/intro_starting_theme.xml",
+    "res/values-v31/intro_starting_theme.xml",
+    "res/drawable/intro_transparent_icon.xml",
     "java/com/earthunlock/app/BrandDialog.kt",
     "java/com/earthunlock/app/LaunchIntro.kt",
     "java/com/earthunlock/app/TimelineActivity.kt",
@@ -494,5 +498,74 @@ b = once(b, "            row -> panel", "            row -> card")
 b = once(b, "val right = if (trailingCheck && selected) icon(context, R.drawable.ic_brand_check, tint) else null",
 '''val right = if (trailingCheck && selected) icon(context, R.drawable.ic_brand_check, tint) else null''')
 brand.write_text(b, encoding="utf-8")
+
+# Android 12+ creates its own starting window before Activity.onCreate.
+# Suppress the duplicate launcher emblem only for MainActivity. Restore its
+# original runtime theme before super.onCreate; other activities and launcher
+# icon resources stay unchanged. The OS may still show a brief solid window.
+import re
+import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape
+manifest = base / "AndroidManifest.xml"
+manifest_text = manifest.read_text(encoding="utf-8")
+android_ns = "{http://schemas.android.com/apk/res/android}"
+application = ET.fromstring(manifest_text).find("application")
+assert application is not None
+entries = [a for a in application.findall("activity")
+           if a.get(android_ns + "name", "").split(".")[-1] == "MainActivity"]
+assert len(entries) == 1
+entry = entries[0]
+original_theme = entry.get(android_ns + "theme") or application.get(android_ns + "theme")
+assert original_theme and re.fullmatch(r"@(?:android:)?style/[A-Za-z0-9_.]+", original_theme), original_theme
+theme_name = "MyEarthIntroStartingTheme"
+new_theme = "@style/" + theme_name
+name = entry.get(android_ns + "name")
+tag_re = re.compile(r'<activity\b(?=[^>]*\bandroid:name\s*=\s*["\']' + re.escape(name) + r'["\'])[^>]*>')
+tags = list(tag_re.finditer(manifest_text))
+assert len(tags) == 1
+tag = tags[0].group()
+if entry.get(android_ns + "theme"):
+    updated_tag = re.sub(r'android:theme\s*=\s*["\'][^"\']*["\']', 'android:theme="' + new_theme + '"', tag, count=1)
+else:
+    updated_tag = tag[:-1] + '\n            android:theme="' + new_theme + '">'
+new_manifest = manifest_text[:tags[0].start()] + updated_tag + manifest_text[tags[0].end():]
+# Confirm that the sole semantic manifest change is the launch activity theme.
+parsed = ET.fromstring(new_manifest)
+parsed_entry = [a for a in parsed.find("application").findall("activity")
+                if a.get(android_ns + "name") == name][0]
+assert parsed_entry.get(android_ns + "theme") == new_theme
+if entry.get(android_ns + "theme"):
+    parsed_entry.set(android_ns + "theme", entry.get(android_ns + "theme"))
+else:
+    del parsed_entry.attrib[android_ns + "theme"]
+assert ET.tostring(parsed) == ET.tostring(ET.fromstring(manifest_text))
+manifest.write_text(new_manifest, encoding="utf-8")
+
+for folder, modern in [("values", False), ("values-v31", True)]:
+    dest = base / "res" / folder / "intro_starting_theme.xml"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    assert not dest.exists()
+    extra = """        <item name="android:windowSplashScreenBackground">#031124</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/intro_transparent_icon</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">#00000000</item>
+""" if modern else ""
+    dest.write_text('<resources>\n    <style name="' + theme_name + '" parent="' + escape(original_theme) + '">\n'
+                    '        <item name="android:windowBackground">#031124</item>\n'
+                    + extra + '    </style>\n</resources>\n', encoding="utf-8")
+transparent = base / "res/drawable/intro_transparent_icon.xml"
+assert not transparent.exists()
+transparent.write_text("""<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#00000000" android:pathData="M0,0 L108,0 L108,108 L0,108 Z" />
+</vector>
+""", encoding="utf-8")
+runtime_theme = ("android.R.style." if original_theme.startswith("@android:") else "R.style.") + original_theme.split("/")[-1].replace(".", "_")
+m = main.read_text(encoding="utf-8")
+m = once(m, "        super.onCreate(savedInstanceState)",
+         "        setTheme(" + runtime_theme + ")\n        super.onCreate(savedInstanceState)")
+main.write_text(m, encoding="utf-8")
+print("Launch window uses transparent emblem; restored runtime theme:", original_theme)
+
 assert protected() == before, "Unrelated source changed"
 print("Draft 5-1 launch/dashboard/menu source applied. Version intentionally unchanged.")
