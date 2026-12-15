@@ -150,7 +150,7 @@ def main(s):
         refreshTodayRoute()
         // A missed boot broadcast or OEM interruption can recover when the
         // app becomes visible, but never revive a manually stopped session.
-        if (!restoreAttempted && !LocationTrackingService.isRunning && RecordingResume.eligible(this)) {
+        if (!restoreAttempted && startRequestedAt == 0L && !LocationTrackingService.isRunning && RecordingResume.eligible(this)) {
             restoreAttempted = true
             try {
                 ContextCompat.startForegroundService(this,
@@ -190,7 +190,7 @@ def timeline(s):
     s=once(s,"        val valueHeight = dp(19).coerceAtLeast((dp(19) * resources.configuration.fontScale).toInt())","        val valueHeight = dp(16).coerceAtLeast((dp(16) * resources.configuration.fontScale).toInt())")
     return s
 edit("TimelineActivity.kt",timeline)
-for folder, label, short in [("values","Today's route","Route"),("values-ko","오늘 이동 경로","경로"),("values-ja","今日の移動経路","経路")]:
+for folder, label, short in [("values","Today route","Route"),("values-ko","오늘 이동 경로","경로"),("values-ja","今日の移動経路","経路")]:
     p=base/"res"/folder/"strings.xml"
     s=p.read_text(encoding="utf-8")
     s=once(s,"</resources>",f'    <string name="design_route_toggle">{label}</string>\n    <string name="design_route_short">{short}</string>\n</resources>')
@@ -303,7 +303,6 @@ def setup_panel(s):
             LayoutParams(-1, dp(52)))
         footer.addView(actionButton(context.getString(R.string.setup_finish), false, onFinish),
             LayoutParams(-1, dp(48)).apply { topMargin = dp(8) })""")
-    s=once(s,"        private val", "        private val") if False else s
     for old,new in [
         ("Color.rgb(13, 25, 38)","Color.rgb(9, 25, 48)"),
         ("Color.rgb(27, 45, 58)","Color.rgb(231, 241, 249)"),
