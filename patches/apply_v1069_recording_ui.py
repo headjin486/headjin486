@@ -190,7 +190,7 @@ def timeline(s):
     s=once(s,"        val valueHeight = dp(19).coerceAtLeast((dp(19) * resources.configuration.fontScale).toInt())","        val valueHeight = dp(16).coerceAtLeast((dp(16) * resources.configuration.fontScale).toInt())")
     return s
 edit("TimelineActivity.kt",timeline)
-for folder, label, short in [("values","Today route","Route"),("values-ko","오늘 이동 경로","경로"),("values-ja","今日の移動経路","経路")]:
+for folder, label, short in [("values","Today route","Route"),("values-ko","오늘 이동 경로","오늘 경로"),("values-ja","今日の移動経路","経路")]:
     p=base/"res"/folder/"strings.xml"
     s=p.read_text(encoding="utf-8")
     s=once(s,"</resources>",f'    <string name="design_route_toggle">{label}</string>\n    <string name="design_route_short">{short}</string>\n</resources>')
@@ -271,6 +271,22 @@ def setup_main(s):
         // after reboot. Do not start from a passive permission grant.
         if (!LocationTrackingService.isRunning) startLocationTrackingService()
         refreshFirstRunSetup()
+        // Optional account and backup are the next step of the same guided
+        // setup, not a condition for local recording.
+        if (firstRunPending && setupPanel != null) {
+            if (googleConnected()) {
+                if (!FirebaseBackupManager.isEnabled(this)) confirmCloudBackupOptIn()
+            } else {
+                BrandDialog.Builder(this)
+                    .setTitle(R.string.setup_google)
+                    .setHeaderIcon(R.drawable.ic_brand_cloud)
+                    .setMessage(R.string.design_setup_account_optional)
+                    .setNegativeButton(R.string.design_setup_later, null)
+                    .setPositiveButton(R.string.setup_google) { _, _ ->
+                        startGoogleRecoveryFlow(restoreExisting = true)
+                    }.show()
+            }
+        }
     }
 
     private fun requestSetupLocation() {""")
@@ -327,16 +343,20 @@ def setup_panel(s):
     return s
 edit("FirstRunSetupPanel.kt",setup_panel)
 labels=[
-    ("values","Recommended recording setup","Agree and start recording","This choice starts recording and enables automatic restart after reboot once required permissions are granted. Google sign-in and cloud backup remain optional and require their own confirmation."),
-    ("values-ko","권한 및 추천 설정 시작","동의하고 기록 시작","이 선택은 필요한 권한이 허용되면 기록을 시작하고 재부팅 후 자동 재개를 설정합니다. Google 계정 로그인과 클라우드 백업은 선택 사항이며 별도로 확인합니다."),
-    ("values-ja","権限と推奨設定を開始","同意して記録開始","必要な権限を許可すると記録を開始し、再起動後の自動再開を設定します。Google ログインとクラウドバックアップは任意で、別途確認が必要です。")
+    ("values","Recommended recording setup","Agree and start recording","This choice starts recording and enables automatic restart after reboot once required permissions are granted. Google sign-in and cloud backup remain optional and require their own confirmation.","Connect a Google account to protect your footsteps if you change devices. You can record locally without an account. Backup requires separate confirmation.","Not now","You can skip optional settings. Recording begins only when you agree to recommended setup or choose Start recording."),
+    ("values-ko","권한 및 추천 설정 시작","동의하고 기록 시작","이 선택은 필요한 권한이 허용되면 기록을 시작하고 재부팅 후 자동 재개를 설정합니다. Google 계정 로그인과 클라우드 백업은 선택 사항이며 별도로 확인합니다.","기기를 변경해도 발자취를 보관할 수 있도록 Google 계정을 연결할 수 있습니다. 계정 없이도 기기에 기록할 수 있으며 백업은 별도 동의가 필요합니다.","나중에","선택 설정은 나중에 할 수 있어요. 추천 설정에 동의하거나 기록 시작을 눌러야 기록이 시작됩니다."),
+    ("values-ja","権限と推奨設定を開始","同意して記録開始","必要な権限を許可すると記録を開始し、再起動後の自動再開を設定します。Google ログインとクラウドバックアップは任意で、別途確認が必要です。","機種変更時に足跡を保護するため Google アカウントを接続できます。アカウントなしでも端末に記録でき、バックアップには別途同意が必要です。","後で","任意の設定は後で行えます。推奨設定に同意するか記録開始を選ぶと記録が始まります。")
 ]
-for folder,title,accept,explain in labels:
+for folder,title,accept,explain,account,later,skip in labels:
     p=base/"res"/folder/"strings.xml"
     s=p.read_text(encoding="utf-8")
     s=once(s,"</resources>",f'    <string name="design_setup_title">{title}</string>\n    <string name="design_setup_accept">{accept}</string>\n    <string name="design_setup_explain">{explain}</string>\n</resources>')
+    # Optional account step follows recording setup, with its own approval.
+    s=once(s,"</resources>",f'    <string name="design_setup_account_optional">{account}</string>\n    <string name="design_setup_later">{later}</string>\n</resources>')
     # Delete unused 68-only UI labels, not persisted recording data.
     import re
+    s,n=re.subn(r'(?m)(<string name="setup_skip_note">).*?(</string>)',lambda m:m.group(1)+skip+m.group(2),s)
+    assert n==1
     s=re.sub(r'(?m)^    <string name="design_(?:list|points|duration|recent|all)">.*?</string>\n','',s)
     p.write_text(s,encoding="utf-8")
 assert protected()==before
