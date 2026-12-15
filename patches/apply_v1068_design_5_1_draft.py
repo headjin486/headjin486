@@ -45,7 +45,7 @@ old = """        if (!languageSaved) {
         } else {
             maybeShowFirstRunSetup()
         }"""
-new = """        val showExistingSetup = {
+new = """        val showExistingSetup: () -> Unit = {
             if (!isFinishing && !isDestroyed) {
                 if (!languageSaved) {
                     showLanguageDialog(firstLaunch = true)
