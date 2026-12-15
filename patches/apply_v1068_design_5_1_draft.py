@@ -372,5 +372,103 @@ for folder, labels in [
                    for name, value in zip(("design_today","design_calendar","design_list","design_points"), labels))
     f.write_text(once(x, "</resources>", rows + "</resources>"), encoding="utf-8")
 
+
+# Match the actual approved 5-1 screen arrangement: Today opens from the map,
+# the calendar has a recent-record section, and the route card has measured stats.
+main = pkg / "MainActivity.kt"
+m = main.read_text(encoding="utf-8")
+m = section(m, "val timelineButton = Button(this)", "val recordActionButton = Button(this)", lambda x: palette(x, [
+    ("text = getString(R.string.timeline_title)", "text = getString(R.string.design_today)"),
+    ("contentDescription = getString(R.string.timeline_title)", "contentDescription = getString(R.string.design_today)"),
+    ("startActivity(Intent(this@MainActivity, TimelineActivity::class.java))", 'startActivity(Intent(this@MainActivity, TimelineActivity::class.java).putExtra("design_today", true))'),
+]))
+main.write_text(m, encoding="utf-8")
+
+t = timeline.read_text(encoding="utf-8")
+t = once(t, 'todayMode = savedInstanceState?.getBoolean("todayMode") ?: false',
+         'todayMode = savedInstanceState?.getBoolean("todayMode") ?: intent.getBooleanExtra("design_today", false)')
+t = once(t, '    private lateinit var pointsText: TextView', '''    private lateinit var pointsText: TextView
+    private lateinit var durationText: TextView
+    private lateinit var speedText: TextView
+    private lateinit var recentRecords: LinearLayout''')
+t = once(t, '        body.addView(calendar, widthHeight(-1, -2))', '''        body.addView(calendar, widthHeight(-1, -2))
+        recentRecords = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(recentRecords, widthHeight(-1, -2))''')
+t = once(t, '        body.addView(pointsText, widthHeight(-1, -2))', '''        body.addView(pointsText, widthHeight(-1, -2))
+        val motionCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = shape(Color.rgb(235, 244, 251), 16)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        durationText = label("", 15f, ink, true)
+        speedText = label("", 15f, ink, true)
+        motionCard.addView(durationText, widthHeight(-1, -2))
+        motionCard.addView(speedText, widthHeight(-1, -2).apply { topMargin = dp(10) })
+        spacer(body, 5, 10)
+        body.addView(motionCard, widthHeight(-1, -2))''')
+t = once(t, '        calendar.visibility = if (todayMode) View.GONE else View.VISIBLE', '''        calendar.visibility = if (todayMode) View.GONE else View.VISIBLE
+        renderRecentRecords()''')
+t = once(t, '    private fun renderHistoryList() {', '''    private fun renderRecentRecords() {
+        recentRecords.removeAllViews()
+        recentRecords.visibility = if (todayMode || listMode) View.GONE else View.VISIBLE
+        if (recentRecords.visibility != View.VISIBLE || loadedMonth != month || days.isEmpty()) return
+        val heading = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        heading.addView(label(getString(R.string.design_recent), 16f, ink, true),
+            LinearLayout.LayoutParams(0, -2, 1f))
+        val all = BrandUi.button(this, getString(R.string.design_all)).apply {
+            setOnClickListener { listMode = true; renderCalendar() }
+        }
+        heading.addView(all, widthHeight(-2, -2))
+        recentRecords.addView(heading, widthHeight(-1, -2))
+        appendHistoryRows(recentRecords, days.entries.sortedByDescending { it.key }.take(3))
+    }
+
+    private fun renderHistoryList() {''')
+t = once(t, '''        for ((date, summary) in entries) {''', '''        appendHistoryRows(calendar, entries)
+    }
+
+    private fun appendHistoryRows(parent: LinearLayout, entries: List<Map.Entry<LocalDate, TimelineDay>>) {
+        for ((date, summary) in entries) {''')
+t = once(t, '            calendar.addView(card, widthHeight(-1, -2).apply { bottomMargin = dp(7) })',
+         '            parent.addView(card, widthHeight(-1, -2).apply { bottomMargin = dp(7) })')
+t = once(t, '        pointsText.text = getString(R.string.design_points, "—")', '''        pointsText.text = getString(R.string.design_points, "—")
+        durationText.text = getString(R.string.design_duration, "—")
+        speedText.text = getString(R.string.design_speed, "—")''')
+t = once(t, '''        pointsText.text = getString(R.string.design_points,
+            summary?.let { String.format(locale, "%,d", it.fixCount) } ?: "—")''', '''        pointsText.text = getString(R.string.design_points,
+            summary?.let { String.format(locale, "%,d", it.fixCount) } ?: "—")
+        // Same accepted segments used by the recorded route. Do not count time
+        // across GPS gaps or estimate movement from stationary/single fixes.
+        // Distance uses the existing end-fix local-date attribution.
+        var elapsedMs = 0L
+        for (segment in detail.segments) {
+            for (i in 1 until segment.size) {
+                val delta = segment[i].time - segment[i-1].time
+                if (delta > 0) elapsedMs += delta
+            }
+        }
+        if (summary != null && elapsedMs > 0L) {
+            val minutes = elapsedMs / 60_000L
+            val seconds = elapsedMs / 1_000L % 60L
+            durationText.text = getString(R.string.design_duration,
+                String.format(locale, "%d:%02d:%02d", minutes / 60L, minutes % 60L, seconds))
+            speedText.text = getString(R.string.design_speed,
+                String.format(locale, "%.1f km/h", summary.distanceMeters * 3600.0 / elapsedMs))
+        } else {
+            durationText.text = getString(R.string.design_duration, "—")
+            speedText.text = getString(R.string.design_speed, "—")
+        }''')
+timeline.write_text(t, encoding="utf-8")
+for folder, labels in [
+    ("values", ("Recent records", "View all", "Recorded route time: %1$s", "Average route speed: %1$s")),
+    ("values-ko", ("최근 발자취", "전체 보기", "기록 구간 시간: %1$s", "평균 구간 속도: %1$s")),
+    ("values-ja", ("最近の足跡", "すべて見る", "記録区間時間：%1$s", "区間平均速度：%1$s")),
+]:
+    f = base / "res" / folder / "strings.xml"
+    x = f.read_text(encoding="utf-8")
+    rows = "".join('    <string name="' + name + '">' + value + '</string>\n'
+                   for name, value in zip(("design_recent","design_all","design_duration","design_speed"), labels))
+    f.write_text(once(x, "</resources>", rows + "</resources>"), encoding="utf-8")
+
 assert protected() == before, "Unrelated source changed"
 print("Draft 5-1 launch/dashboard/menu source applied. Version intentionally unchanged.")
