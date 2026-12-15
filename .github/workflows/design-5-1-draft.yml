@@ -273,6 +273,7 @@ jobs:
           python - <<'PY'
           from PIL import Image
           from pathlib import Path
+          import hashlib
           p = Path('assets/my_earth_launch_artwork.webp')
           if not p.exists():
               # Ephemeral fixture exclusively for code compilation in CI.
@@ -280,6 +281,8 @@ jobs:
               Path('.missing-approved-art').touch()
               Image.new('RGB',(900,1599),(3,17,36)).save(p,'WEBP')
               print('::warning::Compile-only fixture; exact approved artwork is missing.')
+          else:
+              assert hashlib.sha256(p.read_bytes()).hexdigest() == 'af18aeb60a8f8fdec9fcec623202cca34aee18c908cffe158cc963c1182a5a7b', 'Unexpected splash art bytes; do not silently substitute'
           with Image.open(p) as im:
               assert im.format == 'WEBP' and im.width >= 900 and im.height >= 1500
               im.verify()
@@ -345,6 +348,30 @@ jobs:
         working-directory: source
         run: |
           nl -ba app/src/main/java/com/earthunlock/app/MainActivity.kt | sed -n '330,400p'
+      - name: Validate 5-1 resource and navigation wiring
+        working-directory: source
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          p=Path('app/src/main')
+          k=p/'java/com/earthunlock/app'
+          launch=(k/'LaunchIntro.kt').read_text()
+          main=(k/'MainActivity.kt').read_text()
+          timeline=(k/'TimelineActivity.kt').read_text()
+          assert 'HOLD_MS = 1050L' in launch and 'FADE_MS = 200L' in launch
+          assert 'R.drawable.my_earth_launch_artwork' in launch and 'EarthArtwork' not in launch
+          assert 'putExtra("design_today", true)' in main
+          assert 'renderRecentRecords()' in timeline
+          assert 'for (segment in detail.segments)' in timeline
+          assert 'summary.distanceMeters * 3600.0 / elapsedMs' in timeline
+          assert 'FirebaseBackupManager' not in timeline and 'LocationTrackingService' not in timeline
+          for folder in ['values','values-ko','values-ja']:
+              tree=ET.parse(p/'res'/folder/'strings.xml')
+              names={e.attrib.get('name') for e in tree.getroot()}
+              assert {'launch_intro_tagline','design_today','design_calendar','design_list','design_recent','design_all','design_duration','design_speed'} <= names
+          print('PASS: localized 5-1 wiring; no timeline writes or new tracking.')
+          PY
       - name: Compile and unit-test draft only (no release artifacts)
         working-directory: source
         run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
