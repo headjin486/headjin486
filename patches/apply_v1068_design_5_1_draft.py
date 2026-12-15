@@ -557,7 +557,9 @@ for folder, modern in [("values", False), ("values-v31", True)]:
         <item name="android:windowSplashScreenIconBackgroundColor">#00000000</item>
 """ if modern else ""
     dest.write_text('<resources>\n    <style name="' + theme_name + '" parent="' + escape(original_theme) + '">\n'
-                    '        <item name="android:windowBackground">#031124</item>\n'
+                    '        <item name="android:windowBackground">@android:color/transparent</item>\n'
+                    '        <item name="android:windowDisablePreview">true</item>\n'
+                    '        <item name="android:windowShowWallpaper">true</item>\n'
                     + extra + '    </style>\n</resources>\n', encoding="utf-8")
 transparent = base / "res/drawable/intro_transparent_icon.xml"
 assert not transparent.exists()
@@ -576,7 +578,7 @@ m = once(m, "        super.onCreate(savedInstanceState)",
          "            splashScreen.setOnExitAnimationListener { it.remove() }\n"
          "        }")
 main.write_text(m, encoding="utf-8")
-print("Launch window uses transparent emblem; restored runtime theme:", original_theme)
+print("Launch preview suppressed where supported; original opaque runtime theme restored:", original_theme)
 
 assert protected() == before, "Unrelated source changed"
 print("Draft 5-1 launch/dashboard/menu source applied. Version intentionally unchanged.")
