@@ -7,6 +7,7 @@ on:
       - 'patches/apply_v1068_design_5_1_draft.py'
       - 'assets/my_earth_launch_artwork.webp'
       - 'patches/platform-harness/design-5-1-visual.sh'
+      - 'patches/package_v1068_source.py'
       - '.github/workflows/design-5-1-draft.yml'
   workflow_dispatch:
 
@@ -432,7 +433,8 @@ jobs:
           script=script.replace('My footsteps','Today')
           old='ui_find content-desc "Today" tap\nui_find text "Monthly total" check'
           assert old in script
-          script=script.replace(old,'ui_find content-desc "Today" tap\nui_find text "Calendar" tap\nui_find text "Monthly total" check')
+          script=script.replace(old,'ui_find content-desc "Today" tap\nui_find text "Calendar" tap\nui_find text "Monthly total" check\n# The recent-record cards push the selected-day map and statistics below the fold.\n# Scroll the actual page before checking both statistics and map controls.\ndims=$(adb shell wm size | tail -1 | tr -d "\\r" | grep -oE "[0-9]+x[0-9]+")\nw=$(cut -dx -f1 <<< "$dims"); h=$(cut -dx -f2 <<< "$dims")\nadb shell input swipe $((w/50)) $((h*78/100)) $((w/50)) $((h*35/100)) 450\nsleep 1')
+          script=script.replace('old-1066','old-1067').replace('direct-upgrade-1066','direct-upgrade-1067').replace('dashboard-1067-wide-zoom','dashboard-1068-upgrade-wide-zoom')
           Path('upgrade-harness/upgrade.sh').write_text(script)
           PY
       - name: Recheck 68 candidate policy and compile signed APK
