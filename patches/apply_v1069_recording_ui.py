@@ -98,29 +98,24 @@ def main(s):
         recordToolsColumn.addView(timelineButton, LinearLayout.LayoutParams(-1, dp(32)).apply { topMargin = dp(2) })
         recordToolsColumn.addView(recordActionButton, LinearLayout.LayoutParams(-1, dp(32)).apply { topMargin = dp(2) })
 """)
-    # Preserve minimum 48dp controls by allocating route row in existing left-hand
-    # space instead of shrinking touch targets: switch to full-height side control.
-    # The original column remains 100dp. The toggle above is replaced below.
-    start=s.index("        recordToolsColumn.addView(routeToggle")
+    # Keep both existing 48dp actions and use the area-label row for the switch.
+    start=s.index("        routeVisible = getSharedPreferences")
     end=s.index("        // On wide screens",start)
-    s=s[:start]+"""        // Retain both existing 48dp actions. The route switch occupies a
-        // compact row of the statistics column; no third full-height button.
-        timelineButton.minimumHeight = dp(48)
-        recordActionButton.minimumHeight = dp(48)
+    block=s[start:end]
+    block=block[:block.index("        timelineButton.textSize")]
+    block=block.replace("text = getString(R.string.design_route_toggle)","text = getString(R.string.design_route_short)")
+    block+="""
+        val areaLabel = metricsColumn.getChildAt(0)
+        metricsColumn.removeViewAt(0)
+        val areaHeader = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        areaHeader.addView(areaLabel, LinearLayout.LayoutParams(0, -2, 1f))
+        areaHeader.addView(routeToggle, LinearLayout.LayoutParams(-2, dp(32)))
+        metricsColumn.addView(areaHeader, 0, LinearLayout.LayoutParams(-1, dp(32)))
+        countText.layoutParams = countText.layoutParams.apply { height = dp(34) }
         recordToolsColumn.addView(timelineButton, LinearLayout.LayoutParams(-1, dp(48)))
         recordToolsColumn.addView(recordActionButton, LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(4) })
-        // Put the route switch beside the status on the final line. Its touch
-        // target is expanded by the enclosing row where space permits.
-        metricsColumn.removeView(trackingStatusText)
-        val statusRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        statusRow.addView(trackingStatusText, LinearLayout.LayoutParams(0, -2, 1f))
-        routeToggle.text = ""
-        routeToggle.contentDescription = getString(R.string.design_route_toggle)
-        statusRow.addView(routeToggle, LinearLayout.LayoutParams(-2, -2))
-        metricsColumn.addView(statusRow, LinearLayout.LayoutParams(-1, -2))
-"""+s[end:]
-    # Keep visible label for the new control by using the left title row.
-    s=once(s,'        routeToggle.text = ""','        routeToggle.text = getString(R.string.design_route_short)')
+"""
+    s=s[:start]+block+s[end:]
     s=once(s,"        map.overlays.add(fog); map.overlays.add(currentMarker)","""        todayRoute = TimelineRouteOverlay(resources.displayMetrics.density, dateFog = false)
         map.overlays.add(fog); map.overlays.add(todayRoute); map.overlays.add(currentMarker)""")
     s=once(s,"                lastLiveFogRefreshAt = now\n                refreshFog()","                lastLiveFogRefreshAt = now\n                refreshFog()\n                if (now - lastRouteRefresh >= 10_000L) refreshTodayRoute()")
@@ -199,6 +194,143 @@ for folder, label, short in [("values","Today's route","Route"),("values-ko","�
     p=base/"res"/folder/"strings.xml"
     s=p.read_text(encoding="utf-8")
     s=once(s,"</resources>",f'    <string name="design_route_toggle">{label}</string>\n    <string name="design_route_short">{short}</string>\n</resources>')
+    p.write_text(s,encoding="utf-8")
+
+# Unified recording permission path. Consent is explicit and existing users'
+# disabled/stopped choices are preserved. Optional Google account/backup
+# remain separate user-authorized choices using the existing controls.
+def setup_main(s):
+    s=once(s,"    private var firstRunPending = false","""    private var firstRunPending = false
+    private val recommendedLocationCode = 103
+    private val recommendedNotificationCode = 104
+    private var recommendedInProgress = false
+    private var recommendedReturningFromSettings = false""")
+    s=once(s,"            onFinish = {","            onRecommended = { beginRecommendedRecordingSetup() },\n            onFinish = {")
+    s=once(s,"    private fun requestSetupLocation() {","""    private fun beginRecommendedRecordingSetup() {
+        if (recommendedInProgress || isFinishing || isDestroyed) return
+        BrandDialog.Builder(this)
+            .setTitle(R.string.design_setup_title)
+            .setHeaderIcon(R.drawable.ic_brand_location)
+            .setMessage(getString(R.string.location_disclosure_body) + "\\n\\n" +
+                getString(R.string.resume_disclosure) + "\\n\\n" + getString(R.string.design_setup_explain))
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.design_setup_accept) { _, _ ->
+                val saved = getSharedPreferences("my_earth_privacy", MODE_PRIVATE).edit()
+                    .putBoolean("location_disclosure_accepted_v1", true).commit()
+                if (saved && RecordingResume.setEnabled(this, true)) {
+                    recommendedInProgress = true
+                    advanceRecommendedRecordingSetup()
+                }
+            }.show()
+    }
+
+    private fun advanceRecommendedRecordingSetup() {
+        if (!recommendedInProgress || isFinishing || isDestroyed) return
+        if (!RecordingResume.fineLocation(this)) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION), recommendedLocationCode)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), recommendedNotificationCode)
+            return
+        }
+        if (!RecordingResume.backgroundLocation(this) || !RecordingResume.notificationsVisible(this) ||
+            !RecordingResume.locationEnabled(this)) {
+            val label = if (Build.VERSION.SDK_INT >= 30) packageManager.backgroundPermissionOptionLabel.toString()
+                else getString(R.string.resume_allow_always)
+            BrandDialog.Builder(this)
+                .setTitle(R.string.resume_title)
+                .setMessage(getString(R.string.resume_permission_instructions, label))
+                .setNegativeButton(android.R.string.cancel) { _, _ -> abandonRecommendedSetup() }
+                .setPositiveButton(R.string.resume_settings) { _, _ ->
+                    recommendedReturningFromSettings = true
+                    openAppSettings()
+                }
+                .setOnCancelListener { abandonRecommendedSetup() }
+                .show()
+            return
+        }
+        finishRecommendedSetup()
+    }
+
+    private fun abandonRecommendedSetup() {
+        recommendedInProgress = false
+        recommendedReturningFromSettings = false
+        refreshFirstRunSetup()
+    }
+
+    private fun finishRecommendedSetup() {
+        if (!recommendedInProgress || !locationDisclosureAccepted() ||
+            !RecordingResume.enabled(this) || !RecordingResume.fineLocation(this) ||
+            !RecordingResume.backgroundLocation(this) || !RecordingResume.notificationsVisible(this) ||
+            !RecordingResume.locationEnabled(this)) return
+        abandonRecommendedSetup()
+        // The explicit consent button says recording starts now and resumes
+        // after reboot. Do not start from a passive permission grant.
+        if (!LocationTrackingService.isRunning) startLocationTrackingService()
+        refreshFirstRunSetup()
+    }
+
+    private fun requestSetupLocation() {""")
+    s=once(s,"        if (requestCode == resumeNotificationRequestCode) {","""        if (requestCode == recommendedLocationCode) {
+            if (RecordingResume.fineLocation(this)) advanceRecommendedRecordingSetup()
+            else abandonRecommendedSetup()
+            return
+        }
+        if (requestCode == recommendedNotificationCode) {
+            if (RecordingResume.notificationsVisible(this)) advanceRecommendedRecordingSetup()
+            else abandonRecommendedSetup()
+            return
+        }
+        if (requestCode == resumeNotificationRequestCode) {""")
+    s=once(s,"        routeScreenVisible = true\n        refreshTodayRoute()","""        routeScreenVisible = true
+        if (recommendedReturningFromSettings) {
+            recommendedReturningFromSettings = false
+            if (RecordingResume.backgroundLocation(this) && RecordingResume.notificationsVisible(this) &&
+                RecordingResume.fineLocation(this) && RecordingResume.locationEnabled(this)) finishRecommendedSetup()
+            else abandonRecommendedSetup()
+        }
+        refreshTodayRoute()""")
+    # Existing users can access recommended path without resetting their profile.
+    # Keep original settings dialog and its explicit opt-out.
+    return s
+edit("MainActivity.kt",setup_main)
+def setup_panel(s):
+    s=once(s,"    onFinish: () -> Unit","    onRecommended: () -> Unit,\n    onFinish: () -> Unit")
+    s=once(s,"        footer.addView(actionButton(context.getString(R.string.setup_finish), true, onFinish),\n            LayoutParams(-1, dp(52)))","""        footer.addView(actionButton(context.getString(R.string.design_setup_title), true, onRecommended),
+            LayoutParams(-1, dp(52)))
+        footer.addView(actionButton(context.getString(R.string.setup_finish), false, onFinish),
+            LayoutParams(-1, dp(48)).apply { topMargin = dp(8) })""")
+    s=once(s,"        private val", "        private val") if False else s
+    for old,new in [
+        ("Color.rgb(13, 25, 38)","Color.rgb(9, 25, 48)"),
+        ("Color.rgb(27, 45, 58)","Color.rgb(231, 241, 249)"),
+        ("Color.rgb(177, 235, 111)","Color.rgb(99, 181, 255)"),
+        ("Color.rgb(54, 77, 92)","Color.rgb(194, 214, 232)"),
+        ("text.addView(label(context.getString(title), 15f, white, true))","text.addView(label(context.getString(title), 15f, navy, true))"),
+        ("text.addView(label(context.getString(description), 12f, muted)","text.addView(label(context.getString(description), 12f, Color.rgb(48, 69, 92))"),
+        ('val status = label("", 12f, muted, true)','val status = label("", 12f, navy, true)'),
+        ("step.status.setTextColor(if (done) lime else muted)","step.status.setTextColor(if (done) Color.rgb(0, 94, 164) else navy)"),
+        ("setTextColor(if (primary) navy else white)","setTextColor(Color.WHITE)"),
+        ("val fill = if (primary) lime else Color.rgb(42, 66, 79)","val fill = if (primary) Color.rgb(0, 94, 164) else Color.rgb(42, 66, 79)"),
+    ]:
+        s=once(s,old,new)
+    return s
+edit("FirstRunSetupPanel.kt",setup_panel)
+labels=[
+    ("values","Recommended recording setup","Agree and start recording","This choice starts recording and enables automatic restart after reboot once required permissions are granted. Google sign-in and cloud backup remain optional and require their own confirmation."),
+    ("values-ko","권한 및 추천 설정 시작","동의하고 기록 시작","이 선택은 필요한 권한이 허용되면 기록을 시작하고 재부팅 후 자동 재개를 설정합니다. Google 계정 로그인과 클라우드 백업은 선택 사항이며 별도로 확인합니다."),
+    ("values-ja","権限と推奨設定を開始","同意して記録開始","必要な権限を許可すると記録を開始し、再起動後の自動再開を設定します。Google ログインとクラウドバックアップは任意で、別途確認が必要です。")
+]
+for folder,title,accept,explain in labels:
+    p=base/"res"/folder/"strings.xml"
+    s=p.read_text(encoding="utf-8")
+    s=once(s,"</resources>",f'    <string name="design_setup_title">{title}</string>\n    <string name="design_setup_accept">{accept}</string>\n    <string name="design_setup_explain">{explain}</string>\n</resources>')
+    # Delete unused 68-only UI labels, not persisted recording data.
+    import re
+    s=re.sub(r'(?m)^    <string name="design_(?:list|points|duration|recent|all)">.*?</string>\n','',s)
     p.write_text(s,encoding="utf-8")
 assert protected()==before
 print("69 UI: status strip, 1.5s intro, contrast, opt-in route overlay, expanded two-tab timeline, foreground recording recovery.")
