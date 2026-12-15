@@ -17,6 +17,7 @@ allowed = {
     "java/com/earthunlock/app/LaunchIntro.kt",
     "java/com/earthunlock/app/TimelineActivity.kt",
     "java/com/earthunlock/app/TimelineRouteOverlay.kt",
+    "java/com/earthunlock/app/FogOverlay.kt",
     "res/drawable-nodpi/my_earth_launch_artwork.webp",
     *("res/" + d + "/strings.xml" for d in ("values", "values-ko", "values-ja")),
 }
@@ -463,5 +464,35 @@ for folder, labels in [
                    for name, value in zip(("design_recent","design_all","design_duration"), labels))
     f.write_text(once(x, "</resources>", rows + "</resources>"), encoding="utf-8")
 
+
+# Visual refinements after the first real emulator capture. Preserve geometry,
+# erased-cell alpha, projection, GPS/database logic and tile provider.
+fog_file = pkg / "FogOverlay.kt"
+fog = fog_file.read_text(encoding="utf-8")
+fog = once(fog, "Color.argb(225, 10, 20, 36)", "Color.argb(225, 224, 237, 247)")
+fog_file.write_text(fog, encoding="utf-8")
+
+main = pkg / "MainActivity.kt"
+m = main.read_text(encoding="utf-8")
+m = once(m, '''        headerCard.addView(android.view.View(this).apply {
+            background = dashboardSurface(lime, 3, lime)
+        }, LinearLayout.LayoutParams(dp(4), dp(40)).apply { marginEnd = dp(10) })''',
+'''        headerCard.addView(android.widget.ImageView(this).apply {
+            setImageResource(R.mipmap.ic_launcher)
+            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+            importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(10) })''')
+m = section(m, "val headerCard = LinearLayout(this)", "map = MapView(this)", lambda x: palette(x, [
+    ('text = "⋮"', 'text = "☰"'),
+    ('textSize = 22f', 'textSize = 20f'),
+]))
+main.write_text(m, encoding="utf-8")
+
+# More legible map controls and menu rows, keeping native button actions intact.
+b = brand.read_text(encoding="utf-8")
+b = once(b, "            row -> panel", "            row -> card")
+b = once(b, "val right = if (trailingCheck && selected) icon(context, R.drawable.ic_brand_check, tint) else null",
+'''val right = if (trailingCheck && selected) icon(context, R.drawable.ic_brand_check, tint) else null''')
+brand.write_text(b, encoding="utf-8")
 assert protected() == before, "Unrelated source changed"
 print("Draft 5-1 launch/dashboard/menu source applied. Version intentionally unchanged.")
