@@ -95,6 +95,7 @@ if candidates:
 sys.exit(1)
 XMLPY
       ); then
+        if [[ "$action" == coords ]]; then printf "%s\n" "$coords"; return 0; fi
         if [[ "$action" == tap ]]; then adb shell input tap $coords; fi
         echo "PASS: UI $action found $target"
         return 0
@@ -162,6 +163,24 @@ adb shell am start -W -n "$ACT"
 wait "$recorder"
 adb pull /sdcard/my-earth-intro.mp4 visual-1068/intro.mp4
 check_running cold-1068
+# Exercise the real launcher path, not only am start (system surfaces can have
+# different starting-window policy). Keep the unedited recording.
+adb shell input keyevent KEYCODE_HOME
+adb shell am force-stop "$PKG"
+sleep 1
+size=$(adb shell wm size | tail -1 | tr -d '\r' | grep -oE '[0-9]+x[0-9]+')
+width=$(cut -dx -f1 <<< "$size"); height=$(cut -dx -f2 <<< "$size")
+adb shell input swipe $((width/2)) $((height*86/100)) $((width/2)) $((height*20/100)) 400
+sleep 1
+launch_coords=$(ui_find text "MY EARTH" coords)
+adb shell screenrecord --time-limit 8 /sdcard/my-earth-launcher-intro.mp4 >/tmp/intro-launcher-record.log 2>&1 &
+recorder=$!
+sleep 1
+adb shell input tap $launch_coords
+wait "$recorder"
+adb pull /sdcard/my-earth-launcher-intro.mp4 visual-1068/intro-launcher.mp4
+check_running launcher-cold-1068
+ui_find text VisualTest check
 ui_find content-desc Today tap
 ui_find text "Recorded points" check
 adb exec-out screencap -p > visual-1068/today.png
