@@ -433,7 +433,32 @@ jobs:
           old=q.read_text()
           assert "assert 'coerceIn(254, 288)' in timeline" in old
           q.write_text(old.replace("assert 'coerceIn(254, 288)' in timeline","assert 'scroll.fitMap = true' in timeline and 'scroll.minimumMap = dp(220)' in timeline"))
-          print('PASS: approved UI structure and existing consent gates retained.')
+          # The old policy forbade every start in the first-run source region.
+          # Keep that rule for passive setup and assert the explicit new path.
+          policy=Path('scripts/verify-play-release-policy.py')
+          text=policy.read_text()
+          a='assert "startLocationTrackingService()" not in setup'
+          b='assert "RecordingResume.setEnabled" not in setup'
+          assert text.count(a)==1 and text.count(b)==1
+          text=text.replace(a,'''recommended=setup[setup.index("private fun beginRecommendedRecordingSetup()"):setup.index("private fun requestSetupLocation()")]
+passive=setup.replace(recommended, "")
+assert "startLocationTrackingService()" not in passive
+assert "RecordingResume.setEnabled" not in passive
+assert 'onRecommended = { beginRecommendedRecordingSetup() }' in passive
+consent=recommended[:recommended.index("private fun advanceRecommendedRecordingSetup()")]
+assert '.setPositiveButton(R.string.design_setup_accept)' in consent
+assert consent.index('.setPositiveButton(R.string.design_setup_accept)') < consent.index('RecordingResume.setEnabled(this, true)') < consent.index('recommendedInProgress = true')
+assert 'location_disclosure_accepted_v1' in consent and 'R.string.resume_disclosure' in consent and 'R.string.location_disclosure_body' in consent
+finish=recommended[recommended.index("private fun finishRecommendedSetup()"):]
+assert recommended.count("startLocationTrackingService()")==1
+for condition in ("!recommendedInProgress","!locationDisclosureAccepted()","!RecordingResume.enabled(this)","!RecordingResume.fineLocation(this)","!RecordingResume.backgroundLocation(this)","!RecordingResume.notificationsVisible(this)","!RecordingResume.locationEnabled(this)"):
+    assert condition in finish[:finish.index("startLocationTrackingService()")], condition
+assert 'abandonRecommendedSetup()' in finish and 'return' in finish[:finish.index("startLocationTrackingService()")]
+assert 'confirmCloudBackupOptIn()' in finish
+assert 'FirebaseBackupManager.setEnabled' not in recommended''')
+          text=text.replace(b,'assert "RecordingResume.setEnabled" not in passive')
+          policy.write_text(text)
+          print('PASS: approved UI structure and explicit recording and backup consent gates retained.')
           PY
           python scripts/verify-v1056.py
           python scripts/verify-brand-ui.py
