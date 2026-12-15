@@ -389,7 +389,6 @@ t = once(t, 'todayMode = savedInstanceState?.getBoolean("todayMode") ?: false',
          'todayMode = savedInstanceState?.getBoolean("todayMode") ?: intent.getBooleanExtra("design_today", false)')
 t = once(t, '    private lateinit var pointsText: TextView', '''    private lateinit var pointsText: TextView
     private lateinit var durationText: TextView
-    private lateinit var speedText: TextView
     private lateinit var recentRecords: LinearLayout''')
 t = once(t, '        body.addView(calendar, widthHeight(-1, -2))', '''        body.addView(calendar, widthHeight(-1, -2))
         recentRecords = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -401,9 +400,7 @@ t = once(t, '        body.addView(pointsText, widthHeight(-1, -2))', '''        
             setPadding(dp(14), dp(12), dp(14), dp(12))
         }
         durationText = label("", 15f, ink, true)
-        speedText = label("", 15f, ink, true)
         motionCard.addView(durationText, widthHeight(-1, -2))
-        motionCard.addView(speedText, widthHeight(-1, -2).apply { topMargin = dp(10) })
         spacer(body, 5, 10)
         body.addView(motionCard, widthHeight(-1, -2))''')
 t = once(t, '        calendar.visibility = if (todayMode) View.GONE else View.VISIBLE', '''        calendar.visibility = if (todayMode) View.GONE else View.VISIBLE
@@ -432,8 +429,7 @@ t = once(t, '''        for ((date, summary) in entries) {''', '''        appendH
 t = once(t, '            calendar.addView(card, widthHeight(-1, -2).apply { bottomMargin = dp(7) })',
          '            parent.addView(card, widthHeight(-1, -2).apply { bottomMargin = dp(7) })')
 t = once(t, '        pointsText.text = getString(R.string.design_points, "—")', '''        pointsText.text = getString(R.string.design_points, "—")
-        durationText.text = getString(R.string.design_duration, "—")
-        speedText.text = getString(R.string.design_speed, "—")''')
+        durationText.text = getString(R.string.design_duration, "—")''')
 t = once(t, '''        pointsText.text = getString(R.string.design_points,
             summary?.let { String.format(locale, "%,d", it.fixCount) } ?: "—")''', '''        pointsText.text = getString(R.string.design_points,
             summary?.let { String.format(locale, "%,d", it.fixCount) } ?: "—")
@@ -452,22 +448,19 @@ t = once(t, '''        pointsText.text = getString(R.string.design_points,
             val seconds = elapsedMs / 1_000L % 60L
             durationText.text = getString(R.string.design_duration,
                 String.format(locale, "%d:%02d:%02d", minutes / 60L, minutes % 60L, seconds))
-            speedText.text = getString(R.string.design_speed,
-                String.format(locale, "%.1f km/h", summary.distanceMeters * 3600.0 / elapsedMs))
         } else {
             durationText.text = getString(R.string.design_duration, "—")
-            speedText.text = getString(R.string.design_speed, "—")
         }''')
 timeline.write_text(t, encoding="utf-8")
 for folder, labels in [
-    ("values", ("Recent records", "View all", "Recorded route time: %1$s", "Average route speed: %1$s")),
-    ("values-ko", ("최근 발자취", "전체 보기", "기록 구간 시간: %1$s", "평균 구간 속도: %1$s")),
-    ("values-ja", ("最近の足跡", "すべて見る", "記録区間時間：%1$s", "区間平均速度：%1$s")),
+    ("values", ("Recent records", "View all", "Recorded route time: %1$s")),
+    ("values-ko", ("최근 발자취", "전체 보기", "기록 구간 시간: %1$s")),
+    ("values-ja", ("最近の足跡", "すべて見る", "記録区間時間：%1$s")),
 ]:
     f = base / "res" / folder / "strings.xml"
     x = f.read_text(encoding="utf-8")
     rows = "".join('    <string name="' + name + '">' + value + '</string>\n'
-                   for name, value in zip(("design_recent","design_all","design_duration","design_speed"), labels))
+                   for name, value in zip(("design_recent","design_all","design_duration"), labels))
     f.write_text(once(x, "</resources>", rows + "</resources>"), encoding="utf-8")
 
 assert protected() == before, "Unrelated source changed"
