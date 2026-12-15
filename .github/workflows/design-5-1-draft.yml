@@ -6,6 +6,7 @@ on:
     paths:
       - 'patches/apply_v1068_design_5_1_draft.py'
       - 'assets/my_earth_launch_artwork.webp'
+      - 'patches/platform-harness/design-5-1-visual.sh'
       - '.github/workflows/design-5-1-draft.yml'
   workflow_dispatch:
 
@@ -377,6 +378,18 @@ jobs:
       - name: Compile and unit-test draft only (no release artifacts)
         working-directory: source
         run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
+      - name: Capture actual 5-1 screens only with exact artwork
+        if: ${{ hashFiles('.missing-approved-art') == '' }}
+        timeout-minutes: 30
+        run: bash patches/platform-harness/design-5-1-visual.sh
+      - name: Upload visual comparison evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MY-EARTH-1068-actual-UI
+          path: visual-1068/
+          if-no-files-found: ignore
+          retention-days: 30
       - name: Reject visual approval if actual image was absent
         if: always()
         run: |
