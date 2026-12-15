@@ -518,6 +518,25 @@ jobs:
           path: visual-1069/
           if-no-files-found: ignore
           retention-days: 30
+      - name: Require exact artwork and visible route toggle evidence
+        run: |
+          test ! -f .missing-approved-art
+          python - <<'PY'
+          from PIL import Image
+          from pathlib import Path
+          # Only the map region, not the toggle control, is compared.
+          p=Path('visual-1069')
+          a=Image.open(p/'dashboard-route-on.png').convert('RGB')
+          b=Image.open(p/'dashboard-route-off.png').convert('RGB')
+          assert a.size==b.size
+          w,h=a.size
+          region=(0,int(h*.2),w,int(h*.8))
+          def blue(im):
+              return sum(v>r+60 and v>g+20 for r,g,v in im.crop(region).getdata())
+          on,off=blue(a),blue(b)
+          print('Visible blue map pixels: route on',on,'route off',off)
+          assert on-off>=30, 'Toggling route did not visibly add route pixels'
+          PY
       - name: Prepare signed 69 candidate regression harness
         run: |
           python - <<'PY'
