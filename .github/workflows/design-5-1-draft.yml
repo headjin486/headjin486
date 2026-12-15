@@ -5,6 +5,7 @@ on:
     branches: [my-earth-v1068-design-5-1]
     paths:
       - 'patches/apply_v1068_design_5_1_draft.py'
+      - 'assets/my_earth_launch_artwork.webp'
       - '.github/workflows/design-5-1-draft.yml'
   workflow_dispatch:
 
@@ -267,6 +268,18 @@ jobs:
         run: python patches/apply_v1066_continuity.py source
       - name: Apply v0.10.67 approved launcher icon
         run: python patches/apply_v1067_icon.py source
+      - name: Verify packaged 5-1 launch artwork
+        run: |
+          test -s assets/my_earth_launch_artwork.webp
+          python - <<'PY'
+          from PIL import Image
+          from pathlib import Path
+          p = Path('assets/my_earth_launch_artwork.webp')
+          with Image.open(p) as im:
+              assert im.format == 'WEBP' and im.width >= 900 and im.height >= 1500
+              im.verify()
+          assert p.stat().st_size <= 256 * 1024
+          PY
       - name: Apply visual-only 5-1 draft after exact v0.10.67
         run: python patches/apply_v1068_design_5_1_draft.py source
       - name: Check intended palette migration without disabling other assertions
