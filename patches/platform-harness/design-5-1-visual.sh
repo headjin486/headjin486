@@ -152,7 +152,9 @@ ui_find text "Stop recording" tap
 ui_find text "Start recording" check
 adb exec-out screencap -p > visual-1068/dashboard.png
 # Record a real cold start; no artificially extended splash.
+adb shell input keyevent KEYCODE_HOME
 adb shell am force-stop "$PKG"
+sleep 1
 adb shell screenrecord --time-limit 8 /sdcard/my-earth-intro.mp4 >/tmp/intro-record.log 2>&1 &
 recorder=$!
 sleep 1
