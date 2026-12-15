@@ -211,6 +211,8 @@ echo 'PASS: compiled 5-1 cold launch, navigation and wide-window smoke; actual a
 
 # Independent consent path: simulate a user with the OS permissions granted.
 # Actual system reboot tests use an isolated emulator, not production devices.
+adb shell wm size reset
+adb shell wm density reset
 adb shell pm clear "$PKG"
 adb shell pm grant "$PKG" android.permission.ACCESS_COARSE_LOCATION
 adb shell pm grant "$PKG" android.permission.ACCESS_FINE_LOCATION
@@ -226,16 +228,22 @@ sleep 3
 ui_find text "Recommended recording setup" tap
 ui_find text "Agree and start recording" tap
 sleep 3
+ui_find text "Not now" tap
 ui_find text "Open my map" tap
 ui_find text "Stop recording" check
 adb shell input keyevent KEYCODE_HOME
 reboot_device() {
+  local oldboot newboot
+  oldboot=$(adb shell cat /proc/sys/kernel/random/boot_id | tr -d '\r')
   adb reboot
   timeout 180 adb wait-for-device
   for n in $(seq 1 90); do
-    if [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" == 1 ]]; then break; fi
+    newboot=$(adb shell cat /proc/sys/kernel/random/boot_id 2>/dev/null | tr -d '\r' || true)
+    if [[ -n "$newboot" && "$newboot" != "$oldboot" &&
+        "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" == 1 ]]; then break; fi
     sleep 3
   done
+  [[ -n "$newboot" && "$newboot" != "$oldboot" ]]
   [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]
   adb shell input keyevent 82
 }
