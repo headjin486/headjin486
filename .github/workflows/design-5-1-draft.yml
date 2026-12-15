@@ -360,6 +360,19 @@ jobs:
           launch=(k/'LaunchIntro.kt').read_text()
           main=(k/'MainActivity.kt').read_text()
           timeline=(k/'TimelineActivity.kt').read_text()
+          ns='{http://schemas.android.com/apk/res/android}'
+          app=ET.parse(p/'AndroidManifest.xml').getroot().find('application')
+          entry=next(x for x in app.findall('activity') if x.get(ns+'name','').split('.')[-1]=='MainActivity')
+          assert entry.get(ns+'theme')=='@style/MyEarthIntroStartingTheme'
+          assert app.get(ns+'icon') is not None
+          theme=ET.parse(p/'res/values-v31/intro_starting_theme.xml').getroot().find('style')
+          attrs={item.get('name'):item.text for item in theme.findall('item')}
+          assert attrs['android:windowSplashScreenAnimatedIcon']=='@drawable/intro_transparent_icon'
+          assert attrs['android:windowSplashScreenBackground']=='#031124'
+          assert attrs['android:windowSplashScreenIconBackgroundColor']=='#00000000'
+          vector=ET.parse(p/'res/drawable/intro_transparent_icon.xml').getroot()
+          assert all(x.get(ns+'fillColor')=='#00000000' for x in vector.findall('path'))
+          assert 'setTheme(' in main
           assert 'HOLD_MS = 1050L' in launch and 'FADE_MS = 200L' in launch
           assert 'R.drawable.my_earth_launch_artwork' in launch and 'EarthArtwork' not in launch
           assert 'putExtra("design_today", true)' in main
