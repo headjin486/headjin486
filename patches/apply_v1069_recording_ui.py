@@ -293,8 +293,16 @@ def setup_main(s):
             else abandonRecommendedSetup()
         }
         refreshTodayRoute()""")
-    # Existing users can access recommended path without resetting their profile.
-    # Keep original settings dialog and its explicit opt-out.
+    # Existing users can opt in without redoing the initial setup; never silently
+    # enable automatic recording for an existing user who chose not to.
+    s=once(s,"        dialog.show()\n    }\n\n    private fun showAccountAndBackup()", """        BrandUi.append(recording, BrandUi.button(this, getString(R.string.design_setup_title),
+            primary = true, iconId = R.drawable.ic_brand_record).apply {
+            setOnClickListener { dialog.dismiss(); beginRecommendedRecordingSetup() }
+        }, 9)
+        dialog.show()
+    }
+
+    private fun showAccountAndBackup()""")
     return s
 edit("MainActivity.kt",setup_main)
 def setup_panel(s):
