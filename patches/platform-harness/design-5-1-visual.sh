@@ -135,6 +135,21 @@ ui_find text Save tap
 sleep 3
 ui_find text "Open my map" tap
 ui_find text VisualTest check
+# Record a short synthetic route on this isolated emulator, never on a real account.
+adb shell pm grant "$PKG" android.permission.ACCESS_COARSE_LOCATION
+adb shell pm grant "$PKG" android.permission.ACCESS_FINE_LOCATION
+adb shell pm grant "$PKG" android.permission.ACCESS_BACKGROUND_LOCATION
+adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS
+adb emu geo fix 128.4000 36.2000
+ui_find text "Start recording" tap
+ui_find text "Agree and start" tap
+ui_find text "Stop recording" check
+for n in $(seq 1 5); do
+  adb emu geo fix "128.400${n}" "36.200${n}"
+  sleep 5
+done
+ui_find text "Stop recording" tap
+ui_find text "Start recording" check
 adb exec-out screencap -p > visual-1068/dashboard.png
 # Record a real cold start; no artificially extended splash.
 adb shell am force-stop "$PKG"
@@ -155,6 +170,8 @@ ui_find text List tap
 adb exec-out screencap -p > visual-1068/list.png
 adb shell input keyevent 4
 ui_find content-desc "App menu" tap
+ui_find text "Open-source licences" check
+sleep 1
 adb exec-out screencap -p > visual-1068/menu.png
 adb shell input keyevent 4
 adb shell wm size 1440x1552
@@ -166,4 +183,4 @@ ui_find content-desc Today tap
 ui_find text "Recorded points" check
 adb exec-out screencap -p > visual-1068/today-wide.png
 check_running wide-1068
-echo 'PASS: compiled 5-1 cold launch, navigation and wide-window smoke; actual art present. Offline map tiles/recorded route, release upgrade and physical battery still require separate tests.'
+echo 'PASS: compiled 5-1 cold launch, navigation and wide-window smoke; actual art present. Offline tile appearance, release upgrade and physical battery still require separate tests.'
