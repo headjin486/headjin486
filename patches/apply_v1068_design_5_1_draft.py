@@ -15,6 +15,8 @@ allowed = {
     "java/com/earthunlock/app/MainActivity.kt",
     "java/com/earthunlock/app/BrandDialog.kt",
     "java/com/earthunlock/app/LaunchIntro.kt",
+    "java/com/earthunlock/app/TimelineActivity.kt",
+    "java/com/earthunlock/app/TimelineRouteOverlay.kt",
     "res/drawable-nodpi/my_earth_launch_artwork.webp",
     *("res/" + d + "/strings.xml" for d in ("values", "values-ko", "values-ja")),
 }
@@ -222,5 +224,153 @@ internal object LaunchIntro {
 }
 
 """, encoding="utf-8")
+
+# Preserve the read-only timeline worker, local data and route-gap handling.
+timeline = pkg / "TimelineActivity.kt"
+t = timeline.read_text(encoding="utf-8")
+for old, new in [
+    ("private val ink = Color.rgb(29, 38, 35)", "private val ink = Color.rgb(13, 35, 56)"),
+    ("private val muted = Color.rgb(89, 104, 99)", "private val muted = Color.rgb(71, 92, 111)"),
+    ("private val green = Color.rgb(47, 103, 77)", "private val green = Color.rgb(0, 94, 164)"),
+    ("private val tint = Color.rgb(220, 236, 224)", "private val tint = Color.rgb(214, 236, 251)"),
+    ("    private var loadedMonth: YearMonth? = null", """    private var loadedMonth: YearMonth? = null
+    private var todayMode = false
+    private var listMode = false
+    private lateinit var historyNavigation: LinearLayout
+    private lateinit var viewSelector: LinearLayout
+    private lateinit var titleLabel: TextView
+    private lateinit var pointsText: TextView"""),
+    ('        month = YearMonth.from(selected)\n        if (savedInstanceState?', '''        todayMode = savedInstanceState?.getBoolean("todayMode") ?: false
+        listMode = savedInstanceState?.getBoolean("listMode") ?: false
+        if (todayMode) selected = today
+        month = YearMonth.from(selected)
+        if (savedInstanceState?'''),
+    ('''        header.addView(label(getString(R.string.timeline_title), 23f, ink, true).apply { gravity = Gravity.CENTER },
+            LinearLayout.LayoutParams(0, -2, 1f))''', '''        titleLabel = label(getString(R.string.timeline_title), 21f, ink, true).apply { gravity = Gravity.CENTER }
+        header.addView(titleLabel, LinearLayout.LayoutParams(0, -2, 1f))'''),
+    ('        body.addView(navigation)\n', '''        historyNavigation = navigation
+        viewSelector = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = shape(Color.rgb(231, 241, 249), 18)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        body.addView(viewSelector, widthHeight(-1, -2))
+        spacer(body, 4, 8)
+        body.addView(navigation)
+'''),
+    ('        body.addView(metrics, widthHeight(-1, -2))', '''        metrics.background = shape(Color.rgb(235, 244, 251), 16)
+        metrics.setPadding(dp(8), dp(12), dp(8), dp(12))
+        body.addView(metrics, widthHeight(-1, -2))
+        pointsText = label("", 14f, muted).apply {
+            background = shape(Color.rgb(235, 244, 251), 14)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        spacer(body, 5, 10)
+        body.addView(pointsText, widthHeight(-1, -2))'''),
+    ('    private fun renderCalendar() {', '''    private fun renderCalendar() {
+        renderViewSelector()
+        titleLabel.text = getString(if (todayMode) R.string.design_today else R.string.timeline_title)
+        historyNavigation.visibility = if (todayMode) View.GONE else View.VISIBLE
+        monthlyTotal.visibility = if (todayMode) View.GONE else View.VISIBLE
+        calendar.visibility = if (todayMode) View.GONE else View.VISIBLE'''),
+    ('        calendar.removeAllViews()\n', '''        calendar.removeAllViews()
+        dateText.text = dateFormat(R.string.timeline_date_format, selected)
+        if (todayMode) return
+        if (listMode) {
+            renderHistoryList()
+            return
+        }
+'''),
+    ('        distanceText.text = "—"; areaText.text = "—"', '''        distanceText.text = "—"; areaText.text = "—"
+        pointsText.text = getString(R.string.design_points, "—")'''),
+    ('        val summary = detail.summary\n', '''        val summary = detail.summary
+        pointsText.text = getString(R.string.design_points,
+            summary?.let { String.format(locale, "%,d", it.fixCount) } ?: "—")
+'''),
+    ('        outState.putString("date", selected.toString())', '''        outState.putBoolean("todayMode", todayMode)
+        outState.putBoolean("listMode", listMode)
+        outState.putString("date", selected.toString())'''),
+    ('            selected = selected.coerceAtMost(today); month = YearMonth.from(selected)', '''            selected = if (todayMode) today else selected.coerceAtMost(today); month = YearMonth.from(selected)'''),
+]:
+    t = once(t, old, new)
+t = once(t, "    private fun load() {", """    private fun renderViewSelector() {
+        viewSelector.removeAllViews()
+        fun tab(textId: Int, active: Boolean, click: () -> Unit) {
+            val b = BrandUi.button(this, getString(textId), primary = active).apply {
+                textSize = 13f
+                isSelected = active
+                setOnClickListener { click() }
+            }
+            viewSelector.addView(b, LinearLayout.LayoutParams(0, -2, 1f).apply {
+                marginStart = dp(2); marginEnd = dp(2)
+            })
+        }
+        tab(R.string.design_today, todayMode) {
+            if (!todayMode) {
+                todayMode = true
+                selected = today; month = YearMonth.from(today)
+                days = emptyMap(); loadedMonth = null
+                renderCalendar(); load()
+            }
+        }
+        tab(R.string.design_calendar, !todayMode && !listMode) {
+            val wasToday = todayMode
+            todayMode = false; listMode = false
+            renderCalendar()
+            if (wasToday) load()
+        }
+        tab(R.string.design_list, !todayMode && listMode) {
+            val wasToday = todayMode
+            todayMode = false; listMode = true
+            renderCalendar()
+            if (wasToday) load()
+        }
+    }
+
+    private fun renderHistoryList() {
+        if (loadedMonth != month) {
+            calendar.addView(label(getString(R.string.timeline_loading), 14f, muted))
+            return
+        }
+        val entries = days.entries.sortedByDescending { it.key }
+        if (entries.isEmpty()) {
+            calendar.addView(label(getString(R.string.timeline_no_record), 14f, muted))
+            return
+        }
+        for ((date, summary) in entries) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = shape(if (date == selected) tint else Color.rgb(239, 246, 251), 14)
+                setPadding(dp(13), dp(10), dp(13), dp(10))
+                minimumHeight = dp(56)
+                isFocusable = true
+                isSelected = date == selected
+                setOnClickListener { selected = date; renderCalendar(); load() }
+            }
+            card.addView(label(dateFormat(R.string.timeline_date_format, date), 15f, ink, true))
+            val areaLabel = summary.newAreaM2?.let { area(it) } ?: "—"
+            card.addView(label(meters(summary.distanceMeters) + "  ·  " + areaLabel, 13f, muted))
+            calendar.addView(card, widthHeight(-1, -2).apply { bottomMargin = dp(7) })
+        }
+    }
+
+    private fun load() {""")
+timeline.write_text(t, encoding="utf-8")
+route = pkg / "TimelineRouteOverlay.kt"
+r = route.read_text(encoding="utf-8")
+r = once(r, "Color.rgb(59, 116, 82)", "Color.rgb(0, 112, 205)")
+route.write_text(r, encoding="utf-8")
+
+for folder, labels in [
+    ("values", ("Today", "Calendar", "List", "Recorded points: %1$s")),
+    ("values-ko", ("오늘의 발자취", "달력", "목록", "기록 포인트: %1$s개")),
+    ("values-ja", ("今日の足跡", "カレンダー", "一覧", "記録地点：%1$s件")),
+]:
+    f = base / "res" / folder / "strings.xml"
+    x = f.read_text(encoding="utf-8")
+    rows = "".join('    <string name="' + name + '">' + value + '</string>\n'
+                   for name, value in zip(("design_today","design_calendar","design_list","design_points"), labels))
+    f.write_text(once(x, "</resources>", rows + "</resources>"), encoding="utf-8")
+
 assert protected() == before, "Unrelated source changed"
 print("Draft 5-1 launch/dashboard/menu source applied. Version intentionally unchanged.")
