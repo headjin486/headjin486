@@ -364,12 +364,14 @@ jobs:
           assert 'putExtra("design_today", true)' in main
           assert 'renderRecentRecords()' in timeline
           assert 'for (segment in detail.segments)' in timeline
-          assert 'summary.distanceMeters * 3600.0 / elapsedMs' in timeline
+          assert 'speedText' not in timeline and 'design_speed' not in timeline
+          assert 'summary.distanceMeters * 3600.0 / elapsedMs' not in timeline
           assert 'FirebaseBackupManager' not in timeline and 'LocationTrackingService' not in timeline
           for folder in ['values','values-ko','values-ja']:
               tree=ET.parse(p/'res'/folder/'strings.xml')
               names={e.attrib.get('name') for e in tree.getroot()}
-              assert {'launch_intro_tagline','design_today','design_calendar','design_list','design_recent','design_all','design_duration','design_speed'} <= names
+              assert {'launch_intro_tagline','design_today','design_calendar','design_list','design_recent','design_all','design_duration'} <= names
+              assert 'design_speed' not in names
           print('PASS: localized 5-1 wiring; no timeline writes or new tracking.')
           PY
       - name: Compile and unit-test draft only (no release artifacts)
