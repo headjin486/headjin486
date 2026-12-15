@@ -570,7 +570,11 @@ transparent.write_text("""<vector xmlns:android="http://schemas.android.com/apk/
 runtime_theme = ("android.R.style." if original_theme.startswith("@android:") else "R.style.") + original_theme.split("/")[-1].replace(".", "_")
 m = main.read_text(encoding="utf-8")
 m = once(m, "        super.onCreate(savedInstanceState)",
-         "        setTheme(" + runtime_theme + ")\n        super.onCreate(savedInstanceState)\n"\n         "        if (android.os.Build.VERSION.SDK_INT >= 31) {\n"\n         "            splashScreen.setOnExitAnimationListener { it.remove() }\n"\n         "        }")
+         "        setTheme(" + runtime_theme + ")\n"
+         "        super.onCreate(savedInstanceState)\n"
+         "        if (android.os.Build.VERSION.SDK_INT >= 31) {\n"
+         "            splashScreen.setOnExitAnimationListener { it.remove() }\n"
+         "        }")
 main.write_text(m, encoding="utf-8")
 print("Launch window uses transparent emblem; restored runtime theme:", original_theme)
 
