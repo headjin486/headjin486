@@ -1,0 +1,236 @@
+diff -Naur a/app/build.gradle.kts b/app/build.gradle.kts
+--- a/app/build.gradle.kts	2026-12-16 00:07:06.000000000 +0900
++++ b/app/build.gradle.kts	2026-12-16 14:08:55.046359795 +0900
+@@ -24,8 +24,8 @@
+         applicationId = "com.earthunlock.app"
+         minSdk = 26
+         targetSdk = 36
+-        versionCode = 123
+-        versionName = "0.10.70"
++        versionCode = 124
++        versionName = "0.10.71"
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+     testBuildType = "release"
+diff -Naur a/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt b/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt
+--- a/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt	2026-12-16 00:07:06.000000000 +0900
++++ b/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt	2026-12-16 14:08:55.074294639 +0900
+@@ -56,6 +56,14 @@
+     private val movementFilter = PreciseMovementFilter()
+     private val standbyWalkingWake = StandbyWalkingWake()
+     private val handler = Handler(android.os.Looper.getMainLooper())
++    // Allow the immediately preceding precise subscription to deliver during renewal.
++    private var preciseSubscription = false
++    private var retiring: LocationCallback? = null
++    private fun retirePrevious() {
++        val old = retiring ?: return
++        retiring = null
++        try { fused.removeLocationUpdates(old) } catch (_: SecurityException) { failTracking() }
++    }
+     private var requestGeneration = 0
+     private var processingPreciseBatch = false
+     private var deferredFastRequest = false
+@@ -140,7 +148,10 @@
+                 val walkingHint = standbyWalkingWake.accept(loc.elapsedRealtimeNanos/1_000_000L, loc.accuracy,
+                     if (loc.hasSpeed()) loc.speed else null,
+                     if (loc.hasSpeedAccuracy()) loc.speedAccuracyMetersPerSecond else null)
+-                if (speedHint || walkingHint || (old != null && old.distanceTo(loc) >
++                val vehicleHint = old != null && TrackingPowerPolicy.earlyDeparture(
++                    old.accuracy, loc.accuracy, old.distanceTo(loc),
++                    (loc.elapsedRealtimeNanos-old.elapsedRealtimeNanos)/1_000_000L)
++                if (speedHint || walkingHint || vehicleHint || (old != null && old.distanceTo(loc) >
+                         maxOf(20f, 0.65f*(old.accuracy + loc.accuracy)))) beginPrecision(probe = false)
+                 else if (old == null) lowPowerBaseline = android.location.Location(loc)
+             } else standbyWalkingWake.reset()
+@@ -326,10 +337,26 @@
+         val generation = ++requestGeneration
+         precisionRenewAt = if (precise) now()+80_000L else Long.MAX_VALUE
+         currentFix?.cancel(); currentFix = null
+-        try { callback?.let { fused.removeLocationUpdates(it) } } catch (_: SecurityException) { failTracking(); return }
++        retirePrevious()
++        if (stopping.get()) return
++        val previous = callback
++        if (precise && preciseSubscription && previous != null) {
++            retiring = previous
++            handler.postDelayed({ if (retiring === previous) retirePrevious() }, 6_000L)
++        } else {
++            try { previous?.let { fused.removeLocationUpdates(it) } } catch (_: SecurityException) { failTracking(); return }
++        }
++        preciseSubscription = precise
+         val next = object : LocationCallback() {
+             override fun onLocationResult(result: LocationResult) {
+-                receiveBatch(result.locations,generation)
++                if (generation == requestGeneration) {
++                    if (result.locations.any { it.elapsedRealtimeNanos > lastDeliveredNanos &&
++                        it.hasAccuracy() && TrackMath.isValidFix(it.latitude,it.longitude,it.accuracy,it.time) })
++                        retirePrevious()
++                    receiveBatch(result.locations,generation)
++                } else if (this === retiring && !power.standby && !stopping.get()) {
++                    receiveBatch(result.locations,requestGeneration)
++                }
+             }
+         }
+         callback = next
+@@ -378,6 +405,7 @@
+     private fun cancelLocationWork() {
+         handler.removeCallbacks(powerCheck)
+         requestGeneration++
++        retirePrevious()
+         currentFix?.cancel(); currentFix = null
+         significantMotion?.let { sensors?.cancelTriggerSensor(motionListener,it) }
+         callback?.let { if (::fused.isInitialized) fused.removeLocationUpdates(it) }
+diff -Naur a/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt b/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt
+--- a/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt	2026-12-16 00:07:06.000000000 +0900
++++ b/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt	2026-12-16 14:09:24.977874391 +0900
+@@ -12,6 +12,8 @@
+     data class Result(val points: List<Sample> = emptyList(), val moving: Boolean = false, val startsSegment: Boolean = false, val departureAnchor: Boolean = false)
+     private var anchor: Sample? = null
+     private var candidate: Sample? = null
++        set(value) { field = value; if (value == null) previousCandidate = null }
++    private var previousCandidate: Sample? = null
+     private var initialPrevious: Sample? = null
+     // Keep one bounded origin for frequent, individually sub-3m moving fixes.
+     private var coldMotionOrigin: Sample? = null
+@@ -27,6 +29,7 @@
+     private var needsSegment = true
+ 
+     fun pause() {
++        previousCandidate = null
+         candidate = null
+         initialPrevious = null
+         coldMotionOrigin = null
+@@ -150,9 +153,25 @@
+             return commitMovement(points,split)
+         }
+         val b = candidate
++        val prior = previousCandidate
+         if (b != null && p.time-b.point.time in 1L..30_000L && distance(b.point,p) < 3.0) return Result()
++        previousCandidate = b
+         candidate = sample
+         if (b == null || p.time - b.point.time !in 1L..30_000L || !plausible(b,sample)) return Result()
++        if (gap && prior != null && prior.point.time > a.point.time &&
++            p.time-prior.point.time in 1L..20_000L && distance(prior.point,b.point) >= 8.0 &&
++            distance(prior.point,p) < 3.0) {
++            candidate = null
++            return Result()
++        }
++        // On wake the old trip origin may be on the far side of a turn.
++        // Judge three new, consecutive measurements in their own frame.
++        if (gap && prior != null && prior.point.time > a.point.time &&
++            prior.point.time < b.point.time && !trustedStill(prior) &&
++            departureBend(prior,b,sample)) {
++            movingUntil = p.time + 12_000L
++            return commitMovement(listOf(prior,b,sample),true)
++        }
+         // After a real long stop, test first-leg coherence from the observed
+         // parking point when available, not a previous noisy/stale trip point.
+         val recentRest = stationary?.takeIf { b.point.time-it.point.time in 1L..20_000L &&
+@@ -164,7 +183,9 @@
+         // with two observed, uncertainty-exceeding legs and no reversal.
+         val confirmedBend = stationaryConfirmed && recentRest != null &&
+             departureBend(recentRest,b,sample)
+-        if ((!coherent(base,b,sample) && !confirmedBend) ||
++        val drivingBend = !gap && p.time <= movingUntil && trustedSpeed(a) &&
++            (a.speed ?: 0f) >= 4f && departureBend(a,b,sample)
++        if ((!coherent(base,b,sample) && !confirmedBend && !drivingBend) ||
+             (!gap && !plausible(a,b))) return Result()
+         movingUntil = p.time + 12_000
+         return commitMovement(listOf(b,sample),gap)
+@@ -242,6 +263,7 @@
+     }
+ 
+     private fun commitMovement(points: List<Sample>, split: Boolean): Result {
++        previousCandidate = null
+         val last = checkNotNull(anchor)
+         val first = points.first()
+         // After a long stop, start a new segment at an actual recent accurate
+@@ -253,10 +275,13 @@
+                 TrackMath.isNearbyDepartureAnchor(last.point,rest.point) &&
+                 distance(rest.point,first.point) >= 3.0 && plausible(rest,first)
+         }
++        // Do not reveal or count a long straight shortcut across missing observations.
++        val unsupported = !split && first.point.time-last.point.time >= 10_000L &&
++            distance(last.point,first.point) >= 80.0 && stationary == null
+         anchor = points.last(); candidate = null; stationary = null; restCandidate = null; stationaryConfirmed = false; needsSegment = false
+         clearSlowEvidence()
+         return Result(if (departure == null) points else listOf(departure)+points,
+-            moving=true, startsSegment=split, departureAnchor=departure != null)
++            moving=true, startsSegment=split || unsupported, departureAnchor=departure != null)
+     }
+ 
+     private fun distance(a: TrackPoint,b: TrackPoint) = TrackMath.haversineMeters(a.lat,a.lon,b.lat,b.lon)
+diff -Naur a/app/src/main/java/com/earthunlock/app/TrackingPowerPolicy.kt b/app/src/main/java/com/earthunlock/app/TrackingPowerPolicy.kt
+--- a/app/src/main/java/com/earthunlock/app/TrackingPowerPolicy.kt	2026-12-16 00:07:06.000000000 +0900
++++ b/app/src/main/java/com/earthunlock/app/TrackingPowerPolicy.kt	2026-12-16 14:08:55.074462589 +0900
+@@ -6,6 +6,11 @@
+     const val MOVING_DISPLACEMENT_METERS = 5f
+     const val STILL_SAMPLES_BEFORE_SLOW_MODE = 3
+ 
++    // A fresh, well separated pair may wake precise mode. Never save balanced fixes.
++    fun earlyDeparture(oldAccuracy: Float, accuracy: Float, distance: Float, ageMs: Long): Boolean =
++        ageMs in 1L..45_000L && oldAccuracy in 0f..10f && accuracy in 0f..10f &&
++            distance.isFinite() && distance >= maxOf(12f, oldAccuracy + accuracy + 2f)
++
+     fun isMoving(speedMetersPerSecond: Float, displacementMeters: Float): Boolean =
+         speedMetersPerSecond >= MOVING_SPEED_METERS_PER_SECOND ||
+             displacementMeters >= MOVING_DISPLACEMENT_METERS
+diff -Naur a/app/src/test/java/com/earthunlock/app/VehicleContinuityTest.kt b/app/src/test/java/com/earthunlock/app/VehicleContinuityTest.kt
+--- a/app/src/test/java/com/earthunlock/app/VehicleContinuityTest.kt	1970-01-01 09:00:00.000000000 +0900
++++ b/app/src/test/java/com/earthunlock/app/VehicleContinuityTest.kt	2026-12-16 14:09:15.486129418 +0900
+@@ -0,0 +1,56 @@
++package com.earthunlock.app
++
++import org.junit.Assert.*
++import org.junit.Test
++
++class VehicleContinuityTest {
++    private fun fix(x: Int,y: Int,t: Int,v: Float? = null) = PreciseMovementFilter.Sample(
++        TrackPoint(y/111195.0,x/111195.0,4f,1700000000000L + t*1000L),v,v?.let { .2f })
++    private fun drive() = PreciseMovementFilter().also {
++        it.accept(fix(-60,0,0))
++        assertTrue(it.accept(fix(-30,0,3,10f)).moving)
++        assertTrue(it.accept(fix(0,0,6,10f)).moving)
++    }
++    @Test fun noSpeedCornerPreservesMeasuredVertex() {
++        val f=drive()
++        val a=fix(30,0,9); val b=fix(30,30,12)
++        assertTrue(f.accept(a).points.isEmpty())
++        val result=f.accept(b)
++        assertFalse(result.startsSegment)
++        assertEquals(listOf(a,b),result.points)
++    }
++    @Test fun afterMealDepartureTowardOldPointDoesNotLoseBend() {
++        val f=drive(); f.pause()
++        val a=fix(60,0,906); val b=fix(40,0,909); val c=fix(40,20,912)
++        assertTrue(f.accept(a).points.isEmpty())
++        assertTrue(f.accept(b).points.isEmpty())
++        val r=f.accept(c)
++        assertTrue(r.startsSegment); assertFalse(r.departureAnchor)
++        assertEquals(listOf(a,b,c),r.points)
++    }
++    @Test fun unsupportedGapDoesNotGenerateACrossBlockLine() {
++        val f=drive()
++        val a=fix(120,40,18,12f)
++        val result=f.accept(a)
++        assertTrue(result.startsSegment); assertEquals(listOf(a),result.points)
++        assertFalse(f.accept(fix(150,40,21,10f)).startsSegment)
++    }
++    @Test fun ordinaryDrivingRemainsContinuous() {
++        val f=drive()
++        for(i in 1..100) {
++            val result=f.accept(fix(30*i,0,6+3*i,10f))
++            assertTrue(result.moving); assertFalse(result.startsSegment)
++        }
++    }
++    @Test fun wakeRequiresFreshAccurateSeparatedFixes() {
++        assertTrue(TrackingPowerPolicy.earlyDeparture(4f,5f,13f,15000L))
++        assertFalse(TrackingPowerPolicy.earlyDeparture(9f,9f,15f,15000L))
++        assertFalse(TrackingPowerPolicy.earlyDeparture(4f,5f,13f,46000L))
++        assertFalse(TrackingPowerPolicy.earlyDeparture(4f,5f,5f,15000L))
++    }
++    @Test fun noStationaryJumpOnReturn() {
++        val f=drive(); f.pause()
++        for (s in listOf(fix(60,0,906),fix(40,0,909),fix(60,0,912)))
++            assertTrue(f.accept(s).points.isEmpty())
++    }
++}

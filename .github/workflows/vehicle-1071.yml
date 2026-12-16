@@ -1,0 +1,661 @@
+name: MY EARTH 0.10.71 vehicle continuity
+
+on:
+  push:
+    branches: [my-earth-v1071-vehicle]
+    paths:
+      - 'patches/v1071-vehicle.diff'
+      - 'patches/package_v1071_source.py'
+      - '.github/workflows/vehicle-1071.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+# MY EARTH release pipeline: source ZIP + ordered patches; release candidate v0.10.67
+jobs:
+  firebase-rules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Validate backup and deletion in local Firebase emulators only
+        run: |
+          npm install --prefix firebase --no-audit --no-fund
+          npx --prefix firebase firebase emulators:exec --only auth,firestore --project demo-earth-unlock "cd firebase && node --test --test-concurrency=1 firestore.rules.test.mjs account-deletion.emulator.test.mjs"
+  build:
+    needs: firebase-rules
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract Android project
+        run: |
+          unzip -q EarthExplorerAndroid_MVP_v0.7.4_Source.zip -d source
+          test -f source/settings.gradle.kts
+          test -f source/app/build.gradle.kts
+          sed -i 's/private const val POLICY_TEXT/private val POLICY_TEXT/' source/app/src/main/java/com/example/earthexplorer/PrivacyPolicyActivity.kt
+      - name: Configure Firebase Android app
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          test -n "$GOOGLE_SERVICES_JSON" || { echo "GOOGLE_SERVICES_JSON secret is missing"; exit 1; }
+          mkdir -p source/app
+          printf '%s' "$GOOGLE_SERVICES_JSON" > source/app/google-services.json
+          python patches/configure_firebase.py source
+
+      - name: Apply v0.7.5 app improvements
+        run: python patches/apply_v075.py source
+      - name: Apply v0.7.6 exploration and map improvements
+        run: python patches/apply_v076.py source
+      - name: Apply v0.7.7 resume location refresh
+        run: python patches/apply_v077.py source
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Configure persistent APK signing
+        env:
+          ANDROID_SIGNING_BUNDLE: ${{ secrets.ANDROID_SIGNING_BUNDLE }}
+        run: |
+          test -n "$ANDROID_SIGNING_BUNDLE" || { echo "ANDROID_SIGNING_BUNDLE secret is missing"; exit 1; }
+          python - <<'PY'
+          import os, base64
+          from pathlib import Path
+          values = {}
+          for line in os.environ["ANDROID_SIGNING_BUNDLE"].splitlines():
+              if "=" in line:
+                  key, value = line.split("=", 1)
+                  values[key.strip()] = value.strip()
+          required = ["storePassword", "keyAlias", "keyPassword", "keystoreBase64"]
+          missing = [key for key in required if not values.get(key)]
+          if missing:
+              raise SystemExit("Signing bundle missing fields: " + ", ".join(missing))
+          source = Path("source")
+          (source / "upload-key.jks").write_bytes(base64.b64decode(values["keystoreBase64"], validate=True))
+          (source / "keystore.properties").write_text(
+              "storeFile=upload-key.jks\n" + "storePassword=" + values["storePassword"] + "\n"
+              + "keyAlias=" + values["keyAlias"] + "\n" + "keyPassword=" + values["keyPassword"] + "\n",
+              encoding="utf-8")
+          PY
+      - name: Apply v0.7.8 persistent signing
+        run: python patches/apply_v078_signing.py source
+      - name: Apply v0.7.9 local nickname profile
+        run: python patches/apply_v079_profile.py source
+      - name: Apply v0.8.0 adaptive GPS battery optimization
+        run: python patches/apply_v080_battery.py source
+      - name: Apply v0.8.1 global package and localization
+        run: python patches/apply_v081_global.py source
+      - name: Apply v0.8.2 first-launch-only language selection
+        run: python patches/apply_v082_first_launch_language.py source
+      - name: Apply v0.8.3 global brand consistency
+        run: python patches/apply_v083_branding.py source
+      - name: Apply v0.8.4 refined compact menu design
+        run: python patches/apply_v084_menu_design.py source
+      - name: Apply v0.8.5 location marker and follow camera
+        run: python patches/apply_v085_location_follow.py source
+      - name: Apply v0.8.6 two-finger map rotation and compass reset
+        run: python patches/apply_v086_map_rotation.py source
+      - name: Apply v0.8.7 rotated fog alignment and compact compass placement
+        run: python patches/apply_v087_fog_smoothing.py source
+      - name: Apply v0.8.8 minimalist floating controls
+        run: python patches/apply_v088_floating_controls.py source
+      - name: Apply v0.8.9 animated map controls and edge-safe fog
+        run: python patches/apply_v089_map_controls.py source
+      - name: Apply v0.9.0 shared-canvas fog and original text location button
+        run: python patches/apply_v090_shared_fog_canvas.py source
+      - name: Apply v0.9.1 fog overscan and GPS precision
+        run: python patches/apply_v091_fog_gps_precision.py source
+      - name: Apply v0.9.2 12m reveal, screen awake, and travel heading
+        run: python patches/apply_v092_direction_screen_awake.py source
+      - name: Apply v0.9.3 continuous travel-heading follow
+        run: python patches/apply_v093_continuous_heading.py source
+      - name: Apply v0.9.4 explorer badge system
+        run: python patches/apply_v094_badges.py source
+      - name: Apply v0.9.5 polished badge collection UI
+        run: python patches/apply_v095_badge_collection_ui.py source
+      - name: Apply v0.9.7 compact side-by-side settings footer
+        run: python patches/apply_v097_compact_settings_footer.py source
+      - name: Apply v0.9.8 lighter map fog
+        run: python patches/apply_v098_lighter_map_fog.py source
+      - name: Apply v0.9.9 lighter map fog
+        run: python patches/apply_v099_lighter_map_fog.py source
+      - name: Apply v0.10.0 balanced menu and smooth reveal edges
+        run: python patches/apply_v100_balanced_menu_smooth_reveal.py source
+      - name: Apply v0.10.1 MY EARTH brand identity
+        run: python patches/apply_v101_my_earth_brand.py source
+      - name: Apply v0.10.2 custom MY EARTH launcher icon
+        run: python patches/apply_v102_my_earth_icon.py source
+      - name: Apply v0.10.3 clarify map percentage denominator
+        run: python patches/apply_v103_map_percentage_label.py source
+      - name: Apply v0.10.5 top-left OSM attribution overlay
+        run: python patches/apply_v104_osm_attribution.py source
+      - name: Install image tools for high-resolution launcher icon
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-noto-cjk
+          python -m pip install --disable-pip-version-check cairosvg pillow
+      - name: Apply v0.10.6 high-resolution bilingual MY EARTH icon
+        run: python patches/apply_v106_vector_icon.py source
+      - name: Apply v0.10.7 exact approved MY EARTH artwork
+        run: python patches/apply_v107_approved_original_icon.py source
+      - name: Apply v0.10.9 adaptive icon safe-zone scaling
+        run: python patches/apply_v108_icon_safezone.py source
+      - name: Apply v0.10.10 larger adaptive icon artwork
+        run: python patches/apply_v1010_icon_scale.py source
+      - name: Apply v0.10.11 final 78 percent icon scale
+        run: python patches/apply_v1011_icon_scale.py source
+      - name: Apply v0.10.12 Firebase opt-in cell backup
+        run: python patches/apply_v1012_firebase_cell_backup.py source
+      - name: Apply v0.10.13 Firebase UID reuse
+        run: python patches/apply_v1013_firebase_uid_reuse.py source
+      - name: Apply v0.10.14 Google account recovery
+        run: python patches/apply_v1014_google_recovery.py source
+      - name: Apply v0.10.15 cloud backup deletion access
+        run: python patches/apply_v1015_backup_delete_access.py source
+      - name: Apply v0.10.16 cloud backup status and error reporting
+        run: python patches/apply_v1016_backup_status.py source
+      - name: Apply v0.10.17 backup build fix
+        run: python patches/apply_v1017_backup_build_fix.py source
+      - name: Apply v0.10.18 Kotlin interpolation fix
+        run: python patches/apply_v1018_interpolation_fix.py source
+      - name: Apply v0.10.19 Kotlin string fix
+        run: python patches/apply_v1019_kotlin_string_fix.py source
+      - name: Apply v0.10.20 incremental cloud backup
+        run: python patches/apply_v1020_incremental_backup.py source
+      - name: Apply v0.10.21 compact cloud and Google account menu
+        run: python patches/apply_v1021_compact_cloud_account_menu.py source
+      - name: Apply v0.10.22 personal nickname wording
+        run: python patches/apply_v1022_nickname_wording.py source
+      - name: Apply v0.10.26 Play policy location disclosure and privacy notice
+        run: python patches/apply_v1026_play_policy_disclosure.py source
+      - name: Apply v0.10.27 Firebase account and cloud data deletion
+        run: python patches/apply_v1027_account_deletion.py source
+      - name: Apply v0.10.28 MY EARTH OpenStreetMap User-Agent
+        run: python patches/apply_v1028_osm_user_agent.py source
+      - name: Apply v0.10.29 account deletion menu index fix
+        run: python patches/apply_v1029_account_delete_menu_index.py source
+      - name: Apply v0.10.30 accurate foreground location disclosure
+        run: python patches/apply_v1030_location_disclosure.py source
+      - name: Apply v0.10.31 exclusive account menu branches
+        run: python patches/apply_v1031_account_menu_branch.py source
+      - name: Apply v0.10.32 account deletion partial-failure recovery
+        run: python patches/apply_v1032_account_deletion_recovery.py source
+      - name: Apply v0.10.33 stop cloud backup after deletion failure
+        run: python patches/apply_v1033_stop_backup_after_delete_failure.py source
+      - name: Apply v0.10.34 account-scoped cloud backup consent
+        run: python patches/apply_v1034_account_scoped_backup_consent.py source
+      - name: Apply v0.10.35 account menu dialog handoff fix
+        run: python patches/apply_v1035_dismiss_account_menu_before_action.py source
+      - name: Apply v0.10.36 live dashboard badge count
+        run: python patches/apply_v1036_live_badge_count.py source
+      - name: Apply v0.10.37 cloud backup settings branch fix
+        run: python patches/apply_v1037_cloud_backup_menu_branch.py source
+      - name: Apply v0.10.38 deferred account menu dialog handoff
+        run: python patches/apply_v1038_deferred_account_menu_action.py source
+      - name: Apply v0.10.39 fix deferred dispatcher reference
+        run: python patches/apply_v1039_fix_deferred_dispatcher.py source
+      - name: Apply v0.10.40 long-term exploration badge milestones
+        run: python patches/apply_v1040_badge_milestones.py source
+      - name: Apply v0.10.41 Play signing transition version
+        run: python patches/apply_v1041_play_signing_transition.py source
+      - name: Apply v0.10.42 Firebase OAuth refresh version
+        run: python patches/apply_v1042_firebase_oauth_refresh.py source
+      - name: Apply v0.10.43 Google Sign-In failure diagnostics
+        run: python patches/apply_v1043_google_signin_diagnostics.py source
+      - name: Apply v0.10.44 runtime signing and OAuth diagnostics
+        run: python patches/apply_v1044_runtime_signing_diagnostics.py source
+      - name: Apply v0.10.45 release authentication safeguard
+        run: python patches/apply_v1045_release_auth_guard.py source
+      - name: Apply v0.10.46 map-first A dashboard
+        run: python patches/apply_v1046_map_first_ui.py source
+      - name: Apply v0.10.47 startup crash fix
+        run: python patches/apply_v1047_startup_recovery.py source
+      - name: Apply v0.10.48 read and rendering optimization
+        run: python patches/apply_v1048_read_render_stability.py source
+      - name: Apply v0.10.49 tracking and storage stability
+        run: python patches/apply_v1049_tracking_persistence_stability.py source
+      - name: Apply v0.10.50 smooth fog contours
+        run: python patches/apply_v1050_smooth_fog_contours.py source
+      - name: Apply v0.10.51 R8 release optimization
+        run: python patches/apply_v1051_release_r8.py source
+      - name: Apply v0.10.52 consent-based reboot recording recovery
+        run: python patches/apply_v1052_recording_resume.py source
+      - name: Apply v0.10.53 guided first-run setup
+        run: python patches/apply_v1053_first_run_setup.py source
+      - name: Apply v0.10.54 personal timeline and additive migration
+        run: python patches/apply_v1054_timeline.py source
+      - name: Apply v0.10.55 compact and accessible timeline presentation
+        run: python patches/apply_v1055_timeline_polish.py source
+      - name: Apply v0.10.56 Japanese language, settings and timeline
+        run: python patches/apply_v1056_japanese_settings.py source
+      - name: Apply v0.10.57 responsive vertical timeline and compact dashboard
+        run: python patches/apply_v1057_adaptive_dashboard.py source
+      - name: Apply v0.10.58 cohesive MY EARTH menus and dialogs
+        run: python patches/apply_v1058_brand_menus.py source
+      - name: Apply v0.10.59 unified opt-in timeline backup
+        run: python patches/apply_v1059_timeline_backup.py source
+      - name: Apply v0.10.60 movement and fold stability
+        run: python patches/apply_v1060_motion_stability.py source
+      - name: Apply v0.10.61 GPS resume and route continuity
+        run: python patches/apply_v1061_gps_continuity.py source
+      - name: Apply v0.10.62 persistent automatic backup
+        working-directory: source
+        run: patch -p1 --batch --forward --fuzz=0 < ../patches/v1062-auto-backup.diff
+      - name: Apply v0.10.63 quiet recording notification and unified map zoom
+        run: python patches/apply_v1063_quiet_zoom.py source
+      - name: Apply v0.10.64 map and backup operations improvements
+        run: python patches/apply_v1064_operations.py source
+      - name: Apply v0.10.65 conservative network improvements
+        run: python patches/apply_v1065_network.py source
+      - name: Apply v0.10.66 measured departure continuity
+        run: python patches/apply_v1066_continuity.py source
+      - name: Apply v0.10.67 approved launcher icon
+        run: python patches/apply_v1067_icon.py source
+      - name: Check actual artwork or isolate compile-only fixture
+        run: |
+          python - <<'PY'
+          from PIL import Image
+          from pathlib import Path
+          import hashlib
+          p = Path('assets/my_earth_launch_artwork.webp')
+          if not p.exists():
+              # Ephemeral fixture exclusively for code compilation in CI.
+              # Never uploaded, never a release APK/AAB, never a visual approval.
+              Path('.missing-approved-art').touch()
+              Image.new('RGB',(900,1599),(3,17,36)).save(p,'WEBP')
+              print('::warning::Compile-only fixture; exact approved artwork is missing.')
+          else:
+              assert hashlib.sha256(p.read_bytes()).hexdigest() == 'af18aeb60a8f8fdec9fcec623202cca34aee18c908cffe158cc963c1182a5a7b', 'Unexpected splash art bytes; do not silently substitute'
+          with Image.open(p) as im:
+              assert im.format == 'WEBP' and im.width >= 900 and im.height >= 1500
+              im.verify()
+          assert p.stat().st_size <= 256 * 1024
+          PY
+      - name: Apply visual-only 5-1 draft after exact v0.10.67
+        run: python patches/apply_v1068_design_5_1_draft.py source
+      - name: Check intended palette migration without disabling other assertions
+        working-directory: source
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          p=Path('scripts/verify-brand-ui.py')
+          s=p.read_text()
+          assert "Color.rgb(13, 25, 38)" in s and "Color.rgb(177, 235, 111)" in s
+          p.write_text(s.replace("Color.rgb(13, 25, 38)", "Color.rgb(246, 250, 253)").replace("Color.rgb(177, 235, 111)", "Color.rgb(0, 94, 164)"))
+          PY
+      - name: Verify continuity and motion, notification and adaptive layout safeguards
+        working-directory: source
+        run: |
+          python scripts/verify-v1060-stability.py
+          python scripts/verify-v1061-continuity.py
+          python scripts/verify-v1063-ui.py
+          python scripts/verify-v1065-network.py
+      - name: Verify branded UI and existing consent safeguards
+        working-directory: source
+        run: python scripts/verify-brand-ui.py
+      - name: Verify complete localization and consent UI
+        working-directory: source
+        run: python scripts/verify-v1056.py
+      - name: Verify timeline static safeguards
+        working-directory: source
+        run: python scripts/verify-timeline.py
+      - name: Verify Play release policy and account deletion flow
+        working-directory: source
+        run: python scripts/verify-play-release-policy.py
+      - name: Verify Play release manifest and policy-critical configuration
+        working-directory: source
+        run: |
+          set -euo pipefail
+          GRADLE=app/build.gradle.kts
+          MANIFEST=app/src/main/AndroidManifest.xml
+          grep -F 'namespace = "com.earthunlock.app"' "$GRADLE"
+          grep -F 'applicationId = "com.earthunlock.app"' "$GRADLE"
+          grep -F 'compileSdk = 36' "$GRADLE"
+          grep -F 'targetSdk = 36' "$GRADLE"
+          grep -F 'versionCode = 120' "$GRADLE"
+          grep -F 'versionName = "0.10.67"' "$GRADLE"
+          grep -F 'android:foregroundServiceType="location"' "$MANIFEST"
+          grep -F 'android:usesCleartextTraffic="false"' "$MANIFEST"
+          grep -F 'android.permission.ACCESS_BACKGROUND_LOCATION' "$MANIFEST"
+          grep -F 'android.permission.RECEIVE_BOOT_COMPLETED' "$MANIFEST"
+          grep -F 'android.permission.POST_NOTIFICATIONS' "$MANIFEST"
+          grep -F 'android:name=".RecordingBootReceiver" android:exported="false"' "$MANIFEST"
+          grep -F 'android.intent.action.BOOT_COMPLETED' "$MANIFEST"
+          if grep -A4 -B2 'LocationTrackingService' "$MANIFEST" | grep -q 'android:exported="true"'; then
+            echo "Location service must not be exported"
+            exit 1
+          fi
+          test ! -e app/src/main/java/com/earthunlock/app/BadgeManager.kt
+          echo "Play release configuration checks passed."
+      - name: Inspect account menu Kotlin source
+        working-directory: source
+        run: |
+          nl -ba app/src/main/java/com/earthunlock/app/MainActivity.kt | sed -n '330,400p'
+      - name: Validate 5-1 resource and navigation wiring
+        working-directory: source
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          p=Path('app/src/main')
+          k=p/'java/com/earthunlock/app'
+          launch=(k/'LaunchIntro.kt').read_text()
+          main=(k/'MainActivity.kt').read_text()
+          timeline=(k/'TimelineActivity.kt').read_text()
+          ns='{http://schemas.android.com/apk/res/android}'
+          app=ET.parse(p/'AndroidManifest.xml').getroot().find('application')
+          entry=next(x for x in app.findall('activity') if x.get(ns+'name','').split('.')[-1]=='MainActivity')
+          assert entry.get(ns+'theme')=='@style/MyEarthIntroStartingTheme'
+          assert app.get(ns+'icon') is not None
+          theme=ET.parse(p/'res/values-v31/intro_starting_theme.xml').getroot().find('style')
+          attrs={item.get('name'):item.text for item in theme.findall('item')}
+          assert attrs['android:windowSplashScreenAnimatedIcon']=='@drawable/intro_transparent_icon'
+          assert attrs['android:windowSplashScreenBackground']=='#031124'
+          assert attrs['android:windowSplashScreenIconBackgroundColor']=='#00000000'
+          for folder in ['values','values-v31']:
+              style=ET.parse(p/'res'/folder/'intro_starting_theme.xml').getroot().find('style')
+              options={item.get('name'):item.text for item in style.findall('item')}
+              assert options['android:windowDisablePreview']=='true'
+              assert options['android:windowShowWallpaper']=='true'
+              assert options['android:windowBackground']=='@android:color/transparent'
+              assert options.get('android:windowIsTranslucent','false')=='false'
+          vector=ET.parse(p/'res/drawable/intro_transparent_icon.xml').getroot()
+          assert all(x.get(ns+'fillColor')=='#00000000' for x in vector.findall('path'))
+          assert 'setTheme(' in main
+          assert 'HOLD_MS = 1050L' in launch and 'FADE_MS = 200L' in launch
+          assert 'R.drawable.my_earth_launch_artwork' in launch and 'EarthArtwork' not in launch
+          assert 'putExtra("design_today", true)' in main
+          assert 'renderRecentRecords()' in timeline
+          assert 'for (segment in detail.segments)' in timeline
+          assert 'speedText' not in timeline and 'design_speed' not in timeline
+          assert 'summary.distanceMeters * 3600.0 / elapsedMs' not in timeline
+          assert 'FirebaseBackupManager' not in timeline and 'LocationTrackingService' not in timeline
+          for folder in ['values','values-ko','values-ja']:
+              tree=ET.parse(p/'res'/folder/'strings.xml')
+              names={e.attrib.get('name') for e in tree.getroot()}
+              assert {'launch_intro_tagline','design_today','design_calendar','design_list','design_recent','design_all','design_duration'} <= names
+              assert 'design_speed' not in names
+          print('PASS: localized 5-1 wiring; no timeline writes or new tracking.')
+          PY
+      - name: Apply approved 69 UI and automatic recording setup
+        run: python patches/apply_v1069_recording_ui.py source
+      - name: Verify new source before Android build
+        working-directory: source
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          base=Path('app/src/main')
+          p=base/'java/com/earthunlock/app'
+          main=(p/'MainActivity.kt').read_text()
+          timeline=(p/'TimelineActivity.kt').read_text()
+          boot=(p/'RecordingResume.kt').read_text()
+          intro=(p/'LaunchIntro.kt').read_text()
+          assert 'HOLD_MS = 1300L' in intro and 'FADE_MS = 200L' in intro
+          assert 'StatusStrip(navy)' in main and 'StatusStrip(white)' in timeline
+          assert 'isAppearanceLightStatusBars = false' in main and 'isAppearanceLightStatusBars = false' in timeline
+          assert 'Color.argb(225, 34, 54, 80)' in (p/'FogOverlay.kt').read_text()
+          assert 'dateFog = false' in main and 'store.timelineDay(date, zone).segments' in main
+          assert 'getBoolean("today_route_visible", false)' in main
+          assert 'routeScreenVisible' in main and 'routeReadPending' in main
+          assert 'beginRecommendedRecordingSetup' in main and 'finishRecommendedSetup' in main
+          assert 'RecordingResume.setRequested(this@MainActivity, false)' in main
+          assert 'requested(context) && enabled(context)' in boot
+          assert 'Intent.ACTION_BOOT_COMPLETED' in boot
+          assert 'FirstRunSetupPanel' in main and 'onRecommended' in (p/'FirstRunSetupPanel.kt').read_text()
+          for removed in ['listMode','pointsText','durationText','recentRecords','design_list','design_points','design_duration','design_recent','design_all']:
+              assert removed not in timeline, removed
+          assert 'scroll.fitMap = true' in timeline
+          assert 'FirebaseBackupManager' not in timeline and 'LocationTrackingService' not in timeline
+          for folder in ['values','values-ko','values-ja']:
+              names={e.get('name') for e in ET.parse(base/'res'/folder/'strings.xml').getroot()}
+              assert {'design_route_toggle','design_route_short','design_setup_title','design_setup_accept','design_setup_explain'} <= names
+          # Update the obsolete fixed map-height assertion, not the data/consent assertions.
+          q=Path('scripts/verify-timeline.py')
+          old=q.read_text()
+          assert "assert 'coerceIn(254, 288)' in timeline" in old
+          q.write_text(old.replace("assert 'coerceIn(254, 288)' in timeline","assert 'scroll.fitMap = true' in timeline and 'scroll.minimumMap = dp(220)' in timeline"))
+          # The old policy forbade every start in the first-run source region.
+          # Keep that rule for passive setup and assert the explicit new path.
+          policy=Path('scripts/verify-play-release-policy.py')
+          text=policy.read_text()
+          a='assert "startLocationTrackingService()" not in setup'
+          b='assert "RecordingResume.setEnabled" not in setup'
+          assert text.count(a)==1 and text.count(b)==1
+          text=text.replace(a,'''recommended=setup[setup.index("private fun beginRecommendedRecordingSetup()"):setup.index("private fun requestSetupLocation()")]
+          passive=setup.replace(recommended, "")
+          assert "startLocationTrackingService()" not in passive
+          assert "RecordingResume.setEnabled" not in passive
+          assert 'onRecommended = { beginRecommendedRecordingSetup() }' in passive
+          consent=recommended[:recommended.index("private fun advanceRecommendedRecordingSetup()")]
+          assert '.setPositiveButton(R.string.design_setup_accept)' in consent
+          assert consent.index('.setPositiveButton(R.string.design_setup_accept)') < consent.index('RecordingResume.setEnabled(this, true)') < consent.index('recommendedInProgress = true')
+          assert 'location_disclosure_accepted_v1' in consent and 'R.string.resume_disclosure' in consent and 'R.string.location_disclosure_body' in consent
+          finish=recommended[recommended.index("private fun finishRecommendedSetup()"):]
+          assert recommended.count("startLocationTrackingService()")==1
+          for condition in ("!recommendedInProgress","!locationDisclosureAccepted()","!RecordingResume.enabled(this)","!RecordingResume.fineLocation(this)","!RecordingResume.backgroundLocation(this)","!RecordingResume.notificationsVisible(this)","!RecordingResume.locationEnabled(this)"):
+              assert condition in finish[:finish.index("startLocationTrackingService()")], condition
+          assert 'abandonRecommendedSetup()' in finish and 'return' in finish[:finish.index("startLocationTrackingService()")]
+          assert 'confirmCloudBackupOptIn()' in finish
+          assert 'FirebaseBackupManager.setEnabled' not in recommended''')
+          text=text.replace(b,'assert "RecordingResume.setEnabled" not in passive')
+          policy.write_text(text)
+          print('PASS: approved UI structure and explicit recording and backup consent gates retained.')
+          PY
+          python scripts/verify-v1056.py
+          python scripts/verify-brand-ui.py
+          python scripts/verify-timeline.py
+          python scripts/verify-v1061-continuity.py
+          python scripts/verify-v1063-ui.py
+          python scripts/verify-v1065-network.py
+          python scripts/verify-play-release-policy.py
+      - name: Bump isolated 69 candidate to version code 122
+        working-directory: source
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          p=Path('app/build.gradle.kts')
+          s=p.read_text()
+          assert 'versionCode = 120' in s and 'versionName = "0.10.67"' in s
+          p.write_text(s.replace('versionCode = 120','versionCode = 122').replace('versionName = "0.10.67"','versionName = "0.10.69"'))
+          PY
+      - name: Apply v0.10.70 slow walking hotfix to the reconstructed 69 source
+        working-directory: source
+        run: patch -p1 --batch --forward --fuzz=0 < ../patches/v1070-slow-walking.diff
+      - name: Apply vehicle continuity fixes and regression tests
+        working-directory: source
+        run: patch -p1 --batch --forward --fuzz=0 < ../patches/v1071-vehicle.diff
+      - name: Require actual approved launch art
+        run: test ! -f .missing-approved-art
+      - name: Prepare signed 71 candidate regression harness
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          for p in [Path('source/scripts/verify-v1061-continuity.py'),Path('source/scripts/verify-play-release-policy.py')]:
+              s=p.read_text()
+              assert 'versionCode = 120' in s and 'versionName = "0.10.67"' in s
+              p.write_text(s.replace('versionCode = 120','versionCode = 124').replace('versionName = "0.10.67"','versionName = "0.10.71"'))
+          h=Path('patches/platform-harness/ReleaseHarness.java').read_text()
+          h=h.replace('"0.10.67".equals(version)','"0.10.71".equals(version)')
+          h=h.replace('"seed66"','"seed70"').replace('"0.10.66"','"0.10.70"')
+          assert '"seed70".equals(mode)?"0.10.70"' in h
+          assert '"0.10.71".equals(version)' in h
+          Path('upgrade-harness').mkdir(exist_ok=True)
+          Path('upgrade-harness/ReleaseHarness.java').write_text(h)
+          script=Path('patches/platform-harness/quiet-zoom.sh').read_text()
+          script=script.replace('previous-1066','previous-1070').replace('candidate-1067','candidate-1071')
+          script=script.replace('seed66','seed70').replace('0.10.67','0.10.71').replace('0.10.66','0.10.70')
+          script=script.replace('1067-zoom','1071-upgrade-zoom').replace('1067.png','1071-upgrade.png')
+          script=script.replace('My footsteps','Today')
+          old='ui_find content-desc "Today" tap\nui_find text "Monthly total" check'
+          assert old in script
+          script=script.replace(old,'ui_find content-desc "Today" tap\nui_find text "Calendar" tap\nui_find text "Monthly total" check')
+          script=script.replace('old-1066','old-1070').replace('direct-upgrade-1066','direct-upgrade-1070').replace('dashboard-1067-wide-zoom','dashboard-1071-upgrade-wide-zoom')
+          Path('upgrade-harness/upgrade.sh').write_text(script)
+          PY
+      - name: Recheck 71 candidate policy and compile signed APK
+        working-directory: source
+        run: |
+          python scripts/verify-v1061-continuity.py
+          python scripts/verify-play-release-policy.py
+          gradle --no-daemon :app:testDebugUnitTest :app:assembleRelease
+      - name: Download actual signed v0.10.70 APK for direct upgrade
+        uses: actions/download-artifact@v4
+        with:
+          name: MY-EARTH-1070-internal-test-APK
+          run-id: 49680036098
+          github-token: ${{ github.token }}
+          path: previous-1070
+      - name: Stage isolated signed 70 APK and verify matching certificate
+        run: |
+          mv previous-1070/MY-EARTH-v0.10.70-123.apk previous-1070/app-release.apk
+          mkdir -p candidate-1071
+          cp source/app/build/outputs/apk/release/app-release.apk candidate-1071/app-release.apk
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
+          for apk in previous-1070/app-release.apk candidate-1071/app-release.apk; do
+            "$APKSIGNER" verify --print-certs "$apk" | tee /tmp/upgrade-cert.txt
+            grep -iF 'b7ab8377a9fed09f6aaff0e5fff101686753d2130f91e1c7919de2e2ac8cab8a' /tmp/upgrade-cert.txt
+          done
+
+      - name: Compile isolated Android platform-only regression harness
+        env:
+          ANDROID_SIGNING_BUNDLE: ${{ secrets.ANDROID_SIGNING_BUNDLE }}
+        run: |
+          set -euo pipefail
+          sdkmanager "platforms;android-36" "build-tools;36.0.0"
+          export BT="$ANDROID_HOME/build-tools/36.0.0"
+          export AJ="$ANDROID_HOME/platforms/android-36/android.jar"
+          mkdir -p harness-classes harness-dex
+          javac --release 8 -cp "$AJ" -d harness-classes upgrade-harness/ReleaseHarness.java
+          "$BT/d8" --lib "$AJ" --min-api 26 --output harness-dex $(find harness-classes -name '*.class')
+          "$BT/aapt2" link -I "$AJ" --manifest patches/platform-harness/AndroidManifest.xml -o unsigned-harness.apk
+          (cd harness-dex && zip -q ../unsigned-harness.apk classes.dex)
+          "$BT/zipalign" -f 4 unsigned-harness.apk aligned-harness.apk
+          python3 - <<'PY'
+          import os,base64,subprocess,tempfile
+          from pathlib import Path
+          values=dict(line.split('=',1) for line in os.environ['ANDROID_SIGNING_BUNDLE'].splitlines() if '=' in line)
+          values={k.strip():v.strip() for k,v in values.items()}
+          with tempfile.TemporaryDirectory() as tmp:
+              key=Path(tmp)/'upload-key.jks'
+              key.write_bytes(base64.b64decode(values['keystoreBase64'],validate=True))
+              key.chmod(0o600)
+              env=dict(os.environ, HARNESS_STORE_PW=values['storePassword'], HARNESS_KEY_PW=values['keyPassword'])
+              subprocess.run([os.environ['BT']+'/apksigner','sign','--ks',str(key),'--ks-key-alias',values['keyAlias'],'--ks-pass','env:HARNESS_STORE_PW','--key-pass','env:HARNESS_KEY_PW','--out','platform-test.apk','aligned-harness.apk'],env=env,check=True)
+          PY
+          "$BT/apksigner" verify platform-test.apk
+          "$BT/apksigner" verify candidate-1071/app-release.apk
+          "$BT/apksigner" verify previous-1070/app-release.apk
+          echo 'Isolated platform harness compiled and signed'
+      - name: Check signed 70-to-71 upgrade, GPS continuity and data preservation
+        timeout-minutes: 40
+        run: bash upgrade-harness/upgrade.sh
+      - name: Upload signed-upgrade test screenshots (no APK or AAB)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MY-EARTH-1071-upgrade-evidence
+          path: |
+            *-1071-upgrade*.png
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Build internal-test AAB from the exact validated candidate source
+        working-directory: source
+        run: gradle --no-daemon :app:bundleRelease
+      - name: Confirm release APK was not changed after the upgrade regression
+        run: cmp candidate-1071/app-release.apk source/app/build/outputs/apk/release/app-release.apk
+      - name: Verify full offline Apache licence is bundled in both release packages
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          license = Path('patches/apache-2.0.txt').read_bytes()
+          for file in ['source/app/build/outputs/apk/release/app-release.apk','source/app/build/outputs/bundle/release/app-release.aab']:
+              with ZipFile(file) as z:
+                  assert any(z.read(n)==license for n in z.namelist() if z.getinfo(n).file_size==len(license)), file
+                  print('PASS: complete Apache licence packaged:',file)
+          PY
+      - name: Verify signed release APK
+        working-directory: source
+        run: |
+          APK=app/build/outputs/apk/release/app-release.apk
+          test -s "$APK"
+          ls -lh "$APK"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
+          test -n "$APKSIGNER"
+          "$APKSIGNER" verify --print-certs "$APK" | tee /tmp/apk-cert.txt
+          grep -iF 'b7ab8377a9fed09f6aaff0e5fff101686753d2130f91e1c7919de2e2ac8cab8a' /tmp/apk-cert.txt
+      - name: Verify Play Store Android App Bundle and actual R8 output
+        working-directory: source
+        run: |
+          set -euo pipefail
+          AAB=app/build/outputs/bundle/release/app-release.aab
+          test -s "$AAB"
+          ls -lh "$AAB"
+          test -s app/build/outputs/mapping/release/mapping.txt
+          python - <<'PY'
+          import json, zipfile
+          with zipfile.ZipFile("app/build/outputs/bundle/release/app-release.aab") as z:
+              dex = sum(e.file_size for e in z.infolist() if e.filename.startswith("base/dex/") and e.filename.endswith(".dex"))
+              baseline = 15822760
+              print(f"DEX_BASELINE_BYTES={baseline}")
+              print(f"DEX_RELEASE_BYTES={dex}")
+              print(f"DEX_SIZE_REDUCTION_PERCENT={(1-dex/baseline)*100:.2f}")
+              assert dex < baseline, "Optimized DEX must be smaller than v0.10.50"
+              meta = "BUNDLE-METADATA/com.android.tools/r8.json"
+              assert meta in z.namelist(), "R8 metadata missing: do not deliver"
+              print("R8_METADATA=" + json.dumps(json.loads(z.read(meta)), separators=(",", ":")))
+              assert any("mapping.txt" in e.filename or "proguard.map" in e.filename for e in z.infolist()), "Deobfuscation mapping missing"
+          PY
+      - name: Verify bundle signature and assemble sanitized complete source archive
+        run: |
+          set -euo pipefail
+          AAB=source/app/build/outputs/bundle/release/app-release.aab
+          jarsigner -verify "$AAB"
+          keytool -printcert -jarfile "$AAB" | tr -d ':' | grep -iF 'b7ab8377a9fed09f6aaff0e5fff101686753d2130f91e1c7919de2e2ac8cab8a'
+          mkdir -p deliverables
+          python patches/package_v1071_source.py source deliverables/MY-EARTH-v0.10.71-source.zip
+          cp candidate-1071/app-release.apk deliverables/MY-EARTH-v0.10.71-124.apk
+          cp "$AAB" deliverables/MY-EARTH-v0.10.71-124.aab
+          (cd deliverables && sha256sum *.apk *.aab *.zip > SHA256SUMS.txt)
+      - name: Upload gated internal-test APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MY-EARTH-1071-internal-test-APK
+          path: deliverables/MY-EARTH-v0.10.71-124.apk
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload gated internal-test AAB
+        uses: actions/upload-artifact@v4
+        with:
+          name: MY-EARTH-1071-internal-test-AAB
+          path: deliverables/MY-EARTH-v0.10.71-124.aab
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload gated source archive and checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: MY-EARTH-1071-source-and-checksums
+          path: |
+            deliverables/MY-EARTH-v0.10.71-source.zip
+            deliverables/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
