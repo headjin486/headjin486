@@ -1,0 +1,344 @@
+--- a/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt
++++ b/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt
+@@ -13,6 +13,11 @@
+     private var anchor: Sample? = null
+     private var candidate: Sample? = null
+     private var initialPrevious: Sample? = null
++    // Keep one bounded origin for frequent, individually sub-3m moving fixes.
++    private var coldMotionOrigin: Sample? = null
++    // A separate bounded, measured-only trail for corroborated slow walking.
++    private var slowOrigin: Sample? = null
++    private var slowMiddle: Sample? = null
+     // Only an observed accurate fix close to the last committed point; never a fabricated timestamp.
+     private var stationary: Sample? = null
+     private var restCandidate: Sample? = null
+@@ -24,6 +29,8 @@
+     fun pause() {
+         candidate = null
+         initialPrevious = null
++        coldMotionOrigin = null
++        clearSlowEvidence()
+         stationary = null
+         restCandidate = null
+         stationaryConfirmed = false
+@@ -36,6 +43,23 @@
+         if (!TrackMath.isValidFix(p.lat,p.lon,p.accuracy,p.time) || p.time <= lastSeen) return Result()
+         lastSeen = p.time
+         val a = anchor
++        // Very slow but speed-corroborated walking can otherwise be classified as
++        // stationary for minutes. Only use real accurate fixes and two forward legs.
++        val slowPath = slowWalkingPath(sample)
++        if (slowPath != null) {
++            val split = a == null || needsSegment || p.time - a.point.time > 120_000 ||
++                !plausible(a, sample)
++            val points = if (split) slowPath.filter { a == null || it.point.time > a.point.time }
++                else slowPath.filter { it.point.time > checkNotNull(a).point.time && distance(checkNotNull(a).point,it.point) >= 3.0 }
++            if (points.size >= 2) {
++                // Do not bridge a gap to an old anchor. Persist only corroborated observations.
++                anchor = sample
++                candidate = null; initialPrevious = null; coldMotionOrigin = null
++                stationary = null; restCandidate = null; stationaryConfirmed = false
++                needsSegment = false; movingUntil = p.time + 12_000
++                return Result(points, moving = true, startsSegment = split)
++            }
++        }
+         if (a == null) {
+             val first = candidate
+             val earlier = initialPrevious
+@@ -43,23 +67,41 @@
+             candidate = sample
+             if (first == null || p.time - first.point.time !in 1L..30_000L) {
+                 initialPrevious = null
++                coldMotionOrigin = null
+                 return Result()
+             }
+             val step = distance(first.point,p)
++            // Two trusted moving fixes closer than 3m are not stationary.
++            // Keep the first of the short progression instead of replacing it
++            // forever at the 1.5-3s GPS delivery cadence.
++            val accumulatedOrigin = if (trustedSpeed(first) && trustedSpeed(sample)) {
++                val origin = coldMotionOrigin?.takeIf {
++                    p.time-it.point.time in 1L..30_000L && plausible(it,sample)
++                } ?: first
++                coldMotionOrigin = origin
++                origin.takeIf { it != first && plausible(first,sample) &&
++                    distance(it.point,p) >= 3.0 && distance(it.point,p) > distance(it.point,first.point) &&
++                    distance(it.point,p) >= 0.75*(distance(it.point,first.point)+step) }
++            } else {
++                coldMotionOrigin = null
++                null
++            }
+             val trustedMoving = trustedSpeed(sample) && plausible(first,sample) && step >= 3.0
+             // Without trustworthy speed, retain the first two fixes until coherent
+             // progressive movement is shown by a third. Never create a path from a single jump.
+             val coherentStart = earlier != null && plausible(earlier,first) && plausible(first,sample) &&
+                 coherent(earlier,first,sample)
+             val stable = step <= 5.0 && !trustedSpeed(first) && !trustedSpeed(sample)
+-            if (!trustedMoving && !coherentStart && !stable) return Result()
++            if (!trustedMoving && !coherentStart && accumulatedOrigin == null && !stable) return Result()
+             val accepted = when {
+                 coherentStart -> listOf(checkNotNull(earlier),first,sample)
+                 trustedMoving -> listOf(first,sample)
++                accumulatedOrigin != null -> listOf(accumulatedOrigin,sample)
+                 else -> listOf(sample)
+             }
+-            val moving = trustedMoving || coherentStart
+-            anchor = sample; candidate = null; initialPrevious = null; needsSegment = false
++            val moving = trustedMoving || coherentStart || accumulatedOrigin != null
++            anchor = sample; candidate = null; initialPrevious = null; coldMotionOrigin = null; needsSegment = false
++            clearSlowEvidence()
+             stationary = if (moving) null else sample
+             if (moving) movingUntil = p.time + 12_000
+             return Result(accepted,moving,true)
+@@ -128,6 +170,52 @@
+         return commitMovement(listOf(b,sample),gap)
+     }
+ 
++    private fun clearSlowEvidence() {
++        slowOrigin = null
++        slowMiddle = null
++    }
++
++    /** Only a bounded sequence of low, confidently nonzero speeds may use this
++     * alternative. Keep the normal GPS accuracy limit and reject reversals,
++     * stationary/ambiguous velocity, gaps and implausible location changes. */
++    private fun slowWalkingPath(sample: Sample): List<Sample>? {
++        val speed = sample.speed
++        val error = sample.speedAccuracy
++        if (speed == null || error == null || !speed.isFinite() || !error.isFinite() ||
++            error !in 0f..0.35f || speed-error < 0.10f || speed-error >= 0.55f || speed > 1.6f) {
++            clearSlowEvidence()
++            return null
++        }
++        val origin = slowOrigin
++        if (origin == null || sample.point.time-origin.point.time !in 1L..120_000L ||
++            distance(origin.point,sample.point) > 0.0 && !plausible(origin,sample)) {
++            slowOrigin = sample; slowMiddle = null
++            return null
++        }
++        val net = distance(origin.point,sample.point)
++        val middle = slowMiddle
++        if (middle == null) {
++            if (net >= 3.0) slowMiddle = sample
++            return null
++        }
++        val first = distance(origin.point,middle.point)
++        val second = distance(middle.point,sample.point)
++        if (net < first - 2.0 || (second > 0.0 && !plausible(middle,sample))) {
++            slowOrigin = sample; slowMiddle = null
++            return null
++        }
++        val uncertainty = kotlin.math.hypot(origin.point.accuracy.toDouble(),sample.point.accuracy.toDouble())
++        val seconds = (sample.point.time-origin.point.time)/1000.0
++        // A low measured speed cannot explain an arbitrary GPS jump.
++        val allowance = max(6.0,(speed+error+0.35f)*seconds + uncertainty)
++        if (second >= 3.0 && net >= max(6.0,uncertainty) &&
++            net >= first + max(2.0,second*0.45) && net <= allowance) {
++            clearSlowEvidence()
++            return listOf(origin,middle,sample)
++        }
++        return null
++    }
++
+     private fun departureBend(a: Sample,b: Sample,c: Sample): Boolean {
+         if (trustedStill(b) || trustedStill(c) || !plausible(a,b) || !plausible(b,c) ||
+             b.point.time-a.point.time !in 1L..20_000L ||
+@@ -166,6 +254,7 @@
+                 distance(rest.point,first.point) >= 3.0 && plausible(rest,first)
+         }
+         anchor = points.last(); candidate = null; stationary = null; restCandidate = null; stationaryConfirmed = false; needsSegment = false
++        clearSlowEvidence()
+         return Result(if (departure == null) points else listOf(departure)+points,
+             moving=true, startsSegment=split, departureAnchor=departure != null)
+     }
+--- a/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt
++++ b/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt
+@@ -54,6 +54,7 @@
+     private val stopping = AtomicBoolean(false)
+     private val power = RecordingPowerState()
+     private val movementFilter = PreciseMovementFilter()
++    private val standbyWalkingWake = StandbyWalkingWake()
+     private val handler = Handler(android.os.Looper.getMainLooper())
+     private var requestGeneration = 0
+     private var processingPreciseBatch = false
+@@ -136,10 +137,13 @@
+                 val speedHint = loc.hasSpeed() && loc.hasSpeedAccuracy() &&
+                     loc.speed.isFinite() && loc.speedAccuracyMetersPerSecond.isFinite() &&
+                     loc.speed-loc.speedAccuracyMetersPerSecond >= 1f
+-                if (speedHint || (old != null && old.distanceTo(loc) >
++                val walkingHint = standbyWalkingWake.accept(loc.elapsedRealtimeNanos/1_000_000L, loc.accuracy,
++                    if (loc.hasSpeed()) loc.speed else null,
++                    if (loc.hasSpeedAccuracy()) loc.speedAccuracyMetersPerSecond else null)
++                if (speedHint || walkingHint || (old != null && old.distanceTo(loc) >
+                         maxOf(20f, 0.65f*(old.accuracy + loc.accuracy)))) beginPrecision(probe = false)
+                 else if (old == null) lowPowerBaseline = android.location.Location(loc)
+-            }
++            } else standbyWalkingWake.reset()
+             checkPowerDeadline()
+             return
+         }
+@@ -286,6 +290,7 @@
+         if (stopping.get() || !isRunning) return
+         significantMotion?.let { sensors?.cancelTriggerSensor(motionListener,it) }
+         power.start(now(),probe)
++        standbyWalkingWake.reset()
+         updateMode(false)
+         requestLocationMode()
+         schedulePowerCheck()
+@@ -301,6 +306,7 @@
+     private fun enterStandby() {
+         if (stopping.get() || !isRunning) return
+         movementFilter.pause()
++        standbyWalkingWake.reset()
+         val armed = significantMotion?.let { sensors?.requestTriggerSensor(motionListener,it) } == true
+         power.rest(now(),armed)
+         lowPowerBaseline = lastPreciseFix?.takeIf {
+--- a/app/src/main/java/com/earthunlock/app/TrackingPowerPolicy.kt
++++ b/app/src/main/java/com/earthunlock/app/TrackingPowerPolicy.kt
+@@ -52,3 +52,28 @@
+     }
+     fun due(now: Long) = now >= deadline
+ }
++
++/** Existing balanced GPS samples can wake precision for a slow walk. This does
++ * not change sampling cadence, persist a fix, or treat a lone speed as motion. */
++internal class StandbyWalkingWake {
++    private var previous: Long? = null
++
++    fun reset() { previous = null }
++
++    fun accept(timeMs: Long, accuracy: Float, speed: Float?, error: Float?): Boolean {
++        if (!accuracy.isFinite() || accuracy !in 0f..25f ||
++            speed == null || error == null || !speed.isFinite() || !error.isFinite() ||
++            speed > 2f || error !in 0f..0.35f || speed-error < 0.10f) {
++            reset()
++            return false
++        }
++        val last = previous
++        if (last == null || timeMs-last > 45_000L || timeMs <= last) {
++            previous = timeMs
++            return false
++        }
++        if (timeMs-last < 5_000L) return false
++        reset()
++        return true
++    }
++}
+--- /dev/null
++++ b/app/src/test/java/com/earthunlock/app/SlowWalkingRegressionTest.kt
+@@ -0,0 +1,102 @@
++package com.earthunlock.app
++
++import org.junit.Assert.*
++import org.junit.Test
++import kotlin.math.abs
++
++/** Synthetic measured fixes: slow pedestrian, pauses, normal vehicle and noise.
++ * These are not claims about real-device GPS delivery. */
++class SlowWalkingRegressionTest {
++    private fun s(m: Double, ms: Long, speed: Float?, error: Float?, accuracy: Float = 5f) =
++        PreciseMovementFilter.Sample(TrackPoint(m/111195.0,0.0,accuracy,1_700_000_000_000L+ms),speed,error)
++
++    private class Recorder {
++        val fixes = mutableListOf<TimelineFix>()
++        private var last: TrackPoint? = null
++        fun accept(result: PreciseMovementFilter.Result) {
++            for ((i,sample) in result.points.withIndex()) {
++                val point = sample.point
++                if (last != null && point.time <= last!!.time) continue
++                val split = last == null || (i == 0 && result.startsSegment) ||
++                    point.time-last!!.time > 120_000L
++                if (!split && last != null && TrackMath.haversineMeters(last!!.lat,last!!.lon,point.lat,point.lon) < 3.0) continue
++                fixes.add(TimelineFix(point,split,0.0))
++                last = point
++            }
++        }
++        fun distance(): Double = fixes.zipWithNext().sumOf { (a,b) ->
++            if (b.startsSegment) 0.0 else TrackMath.validSegmentDistanceMeters(a.point,b.point)
++        }
++    }
++
++    @Test fun frequentTrustedFixesStartWalkingWithoutThreeMetersPerSample() {
++        for ((speed,interval) in listOf(.8f to 3000L,1.0f to 1500L,1.2f to 1500L)) {
++            val f = PreciseMovementFilter(); val r = Recorder()
++            val step = speed*interval/1000.0
++            for (i in 0..(300/step).toInt()) r.accept(f.accept(s(i*step,i*interval,speed,.2f)))
++            assertTrue("speed=$speed interval=$interval distance=${r.distance()}",r.distance() > 285)
++            assertEquals(1,r.fixes.count { it.startsSegment })
++        }
++    }
++
++    @Test fun slowParentAndChildWalkFromHomeRecordsDistanceEvenOnAlreadyRevealedRoad() {
++        for (speed in listOf(.2f,.35f,.5f)) {
++            val f = PreciseMovementFilter(); val r = Recorder()
++            var ms = 0L
++            repeat(4) { r.accept(f.accept(s(0.0,ms,0f,.1f))); ms += 3000 }
++            val step = speed*3.0
++            for(i in 1..(300/step).toInt()) {
++                r.accept(f.accept(s(i*step,ms,speed,.05f))); ms += 3000
++            }
++            assertTrue("speed=$speed distance=${r.distance()}",r.distance() > 260)
++            val before = r.distance()
++            val end = (300/step).toInt()*step
++            repeat(60) { r.accept(f.accept(s(end,ms,0f,.1f))); ms += 3000 }
++            assertEquals(before,r.distance(),.001)
++            // The actual GPS path back is measured, including repeated roads.
++            for(i in 1..(end/step).toInt()) {
++                r.accept(f.accept(s(end-i*step,ms,speed,.05f))); ms += 3000
++            }
++            assertTrue("return speed=$speed distance=${r.distance()}",r.distance() > 520)
++        }
++    }
++
++    @Test fun slowConfirmedMotionAfterStandbyStartsAtObservedPathNotOldHome() {
++        val f = PreciseMovementFilter(); val r = Recorder()
++        r.accept(f.accept(s(0.0,0,0f,.1f)))
++        r.accept(f.accept(s(0.0,3000,0f,.1f)))
++        f.pause()
++        for(i in 0..150) r.accept(f.accept(s(70.0+i*.9,180_000L+i*3000L,.3f,.08f)))
++        assertTrue(r.distance() > 115)
++        assertTrue(r.distance() < 140)
++        assertTrue(r.fixes.any { it.startsSegment && it.point.lat > 0.0005 })
++    }
++
++    @Test fun stationaryAndReversingNoiseNeverBecomeSlowTravel() {
++        val f = PreciseMovementFilter(); val r = Recorder()
++        r.accept(f.accept(s(0.0,0,0f,.1f)))
++        r.accept(f.accept(s(0.0,3000,0f,.1f)))
++        for(i in 1..100) r.accept(f.accept(s(if(i%2==0) 3.5 else -3.5,3000L+i*3000L,0f,.2f)))
++        assertEquals(0.0,r.distance(),0.0)
++        for(i in 1..100) r.accept(f.accept(s(if(i%2==0) 1.0 else -1.0,303_000L+i*3000L,.2f,.05f)))
++        assertEquals(0.0,r.distance(),0.0)
++        for(i in 1..50) r.accept(f.accept(s(i*5.0,603_000L+i*3000L,1f,.1f,13f)))
++        assertEquals(0.0,r.distance(),0.0)
++    }
++
++    @Test fun standbyUsesTwoQualityWalkingHintsWithoutChangingIdleTimers() {
++        val g = StandbyWalkingWake()
++        assertFalse(g.accept(0,20f,.35f,.1f))
++        assertFalse(g.accept(1000,20f,.35f,.1f))
++        assertTrue(g.accept(15000,20f,.35f,.1f))
++        assertFalse(g.accept(30000,20f,.35f,.1f))
++        assertFalse(g.accept(45000,60f,.35f,.1f))
++        assertFalse(g.accept(60000,20f,.35f,.1f))
++        assertFalse(g.accept(105001,20f,.35f,.1f))
++        assertFalse(g.accept(120000,20f,0f,.1f))
++        val p = RecordingPowerState()
++        p.rest(0,true); assertEquals(120000L,p.deadline)
++        p.rest(0,false); assertEquals(60000L,p.deadline)
++        p.start(0,true); assertEquals(25000L,p.deadline)
++    }
++}
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -24,8 +24,8 @@
+         applicationId = "com.earthunlock.app"
+         minSdk = 26
+         targetSdk = 36
+-        versionCode = 122
+-        versionName = "0.10.69"
++        versionCode = 123
++        versionName = "0.10.70"
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+     testBuildType = "release"
