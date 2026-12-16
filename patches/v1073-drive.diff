@@ -1,0 +1,146 @@
+diff -Naur checked72/app/build.gradle.kts gps73/app/build.gradle.kts
+--- checked72/app/build.gradle.kts	2026-12-16 14:11:06.000000000 +0900
++++ gps73/app/build.gradle.kts	2026-12-16 23:32:43.007733007 +0900
+@@ -24,8 +24,8 @@
+         applicationId = "com.earthunlock.app"
+         minSdk = 26
+         targetSdk = 36
+-        versionCode = 125
+-        versionName = "0.10.72"
++        versionCode = 126
++        versionName = "0.10.73"
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+     testBuildType = "release"
+diff -Naur checked72/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt gps73/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt
+--- checked72/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt	2026-12-16 14:11:06.000000000 +0900
++++ gps73/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt	2026-12-16 23:32:43.010344358 +0900
+@@ -319,7 +319,7 @@
+ 
+     private fun enterStandby() {
+         if (stopping.get() || !isRunning) return
+-        movementFilter.pause()
++        movementFilter.enterStandby()
+         recentWakeFix = null
+         standbyWalkingWake.reset()
+         val armed = significantMotion?.let { sensors?.requestTriggerSensor(motionListener,it) } == true
+diff -Naur checked72/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt gps73/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt
+--- checked72/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt	2026-12-16 14:11:06.000000000 +0900
++++ gps73/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt	2026-12-16 23:32:43.053480234 +0900
+@@ -30,7 +30,16 @@
+     private var movingUntil = 0L
+     private var needsSegment = true
+ 
++    // Only automatic standby can carry a confirmed precise stop into a quick wake.
++    private var standbyStop: Sample? = null
++    fun enterStandby() {
++        val stop = stationary?.takeIf { stationaryConfirmed && trustedStill(it) }
++        pause()
++        standbyStop = stop
++    }
++
+     fun pause() {
++        standbyStop = null
+         approach = null
+         previousCandidate = null
+         candidate = null
+@@ -48,6 +57,7 @@
+         val p = sample.point
+         if (!TrackMath.isValidFix(p.lat,p.lon,p.accuracy,p.time) || p.time <= lastSeen) return Result()
+         lastSeen = p.time
++        standbyStop?.let { if (p.time-it.point.time !in 1L..20_000L || trustedStill(sample)) standbyStop = null }
+         val a = anchor
+         // Very slow but speed-corroborated walking can otherwise be classified as
+         // stationary for minutes. Only use real accurate fixes and two forward legs.
+@@ -59,6 +69,7 @@
+                 else slowPath.filter { it.point.time > checkNotNull(a).point.time && distance(checkNotNull(a).point,it.point) >= 3.0 }
+             if (points.size >= 2) {
+                 // Do not bridge a gap to an old anchor. Persist only corroborated observations.
++                standbyStop = null
+                 approach = null
+                 anchor = sample
+                 candidate = null; initialPrevious = null; coldMotionOrigin = null
+@@ -153,7 +164,13 @@
+             val split = gap || !plausible(a,sample)
+             val buffered = candidate?.takeIf { it.point.time > a.point.time && plausible(it,sample) &&
+                 distance(it.point,p) >= 3.0 && (split || plausible(a,it)) }
+-            val points = if (buffered != null) listOf(buffered,sample) else listOf(sample)
++            // A speed fix arriving third must not discard a measured first leg.
++            val prior = previousCandidate
++            val points = if (gap && buffered != null && prior != null &&
++                prior.point.time > a.point.time && !trustedStill(prior) &&
++                p.time-prior.point.time in 1L..20_000L && departureBend(prior,buffered,sample))
++                listOf(prior,buffered,sample)
++            else if (buffered != null) listOf(buffered,sample) else listOf(sample)
+             if (strongSpeed) movingUntil = p.time + 12_000
+             return commitMovement(points,split)
+         }
+@@ -306,7 +323,12 @@
+         // After a long stop, start a new segment at an actual recent accurate
+         // stationary fix at the same place. The old history stays untouched,
+         // and the stationary anchor itself contributes zero distance and area.
+-        val departure = stationary?.takeIf { rest ->
++        val quickWake = standbyStop?.takeIf {
++            trustedSpeed(first) && distance(it.point,first.point) in 12.0..60.0 &&
++                distance(it.point,first.point) >= it.point.accuracy + first.point.accuracy
++        }
++        standbyStop = null
++        val departure = (stationary ?: quickWake)?.takeIf { rest ->
+             split && rest.point.time > last.point.time &&
+                 first.point.time-rest.point.time in 1L..20_000L &&
+                 TrackMath.isNearbyDepartureAnchor(last.point,rest.point) &&
+diff -Naur checked72/app/src/test/java/com/earthunlock/app/WakeRegressionTest.kt gps73/app/src/test/java/com/earthunlock/app/WakeRegressionTest.kt
+--- checked72/app/src/test/java/com/earthunlock/app/WakeRegressionTest.kt	1970-01-01 09:00:00.000000000 +0900
++++ gps73/app/src/test/java/com/earthunlock/app/WakeRegressionTest.kt	2026-12-16 23:32:43.059195945 +0900
+@@ -0,0 +1,51 @@
++package com.earthunlock.app
++
++import org.junit.Assert.*
++import org.junit.Test
++
++class WakeRegressionTest {
++    private fun p(x:Int,y:Int,t:Int,v:Float?=null) = PreciseMovementFilter.Sample(
++        TrackPoint(y/111195.0,x/111195.0,4f,1700000000000L+t*1000L),v,v?.let { .2f })
++    private fun trip() = PreciseMovementFilter().also {
++        it.accept(p(-60,0,0))
++        it.accept(p(-30,0,3,10f))
++        assertTrue(it.accept(p(0,0,6,10f)).moving)
++    }
++    private fun stop() = trip().also {
++        it.accept(p(1,0,1197,0f))
++        it.accept(p(1,0,1200,0f))
++        it.enterStandby()
++    }
++    @Test fun wakeNearEndOfTwentyMinuteStop() {
++        val first=p(31,0,1206,6f)
++        val r=stop().accept(first)
++        assertTrue(r.startsSegment && r.departureAnchor)
++        assertEquals(listOf(p(1,0,1200,0f),first),r.points)
++    }
++    @Test fun staleDistantManualAndSingleFixRemainSeparate() {
++        assertFalse(stop().accept(p(31,0,1221,6f)).departureAnchor)
++        assertFalse(stop().accept(p(85,0,1210,10f)).departureAnchor)
++        assertFalse(stop().also { it.pause() }.accept(p(31,0,1206,6f)).departureAnchor)
++        val f=trip()
++        f.accept(p(1,0,1200,0f))
++        f.enterStandby()
++        assertFalse(f.accept(p(31,0,1206,6f)).departureAnchor)
++    }
++    @Test fun speedArrivingThirdKeepsMeasuredCorner() {
++        val f=trip()
++        f.enterStandby()
++        val a=p(60,0,1206); val b=p(40,0,1209); val c=p(40,20,1212,7f)
++        assertTrue(f.accept(a).points.isEmpty())
++        assertTrue(f.accept(b).points.isEmpty())
++        val r=f.accept(c)
++        assertTrue(r.startsSegment && !r.departureAnchor)
++        assertEquals(listOf(a,b,c),r.points)
++    }
++    @Test fun reversalCannotRestoreFirstLeg() {
++        val f=trip()
++        f.enterStandby()
++        val a=p(60,0,1206)
++        f.accept(a); f.accept(p(40,0,1209))
++        assertFalse(a in f.accept(p(60,0,1212,7f)).points)
++    }
++}
