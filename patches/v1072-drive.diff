@@ -1,0 +1,155 @@
+diff -Naur a/app/build.gradle.kts b/app/build.gradle.kts
+--- a/app/build.gradle.kts	2026-12-16 05:12:42.000000000 +0900
++++ b/app/build.gradle.kts	2026-12-16 23:08:52.646110982 +0900
+@@ -24,8 +24,8 @@
+         applicationId = "com.earthunlock.app"
+         minSdk = 26
+         targetSdk = 36
+-        versionCode = 124
+-        versionName = "0.10.71"
++        versionCode = 125
++        versionName = "0.10.72"
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+     testBuildType = "release"
+diff -Naur a/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt b/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt
+--- a/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt	2026-12-16 05:12:42.000000000 +0900
++++ b/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt	2026-12-16 23:09:00.415918632 +0900
+@@ -10,6 +10,8 @@
+ internal class PreciseMovementFilter {
+     data class Sample(val point: TrackPoint, val speed: Float? = null, val speedAccuracy: Float? = null, val bearing: Float? = null)
+     data class Result(val points: List<Sample> = emptyList(), val moving: Boolean = false, val startsSegment: Boolean = false, val departureAnchor: Boolean = false)
++    // Independent measured approach, retained only within one continuous leg.
++    private var approach: Sample? = null
+     private var anchor: Sample? = null
+     private var candidate: Sample? = null
+         set(value) { field = value; if (value == null) previousCandidate = null }
+@@ -29,6 +31,7 @@
+     private var needsSegment = true
+ 
+     fun pause() {
++        approach = null
+         previousCandidate = null
+         candidate = null
+         initialPrevious = null
+@@ -56,6 +59,7 @@
+                 else slowPath.filter { it.point.time > checkNotNull(a).point.time && distance(checkNotNull(a).point,it.point) >= 3.0 }
+             if (points.size >= 2) {
+                 // Do not bridge a gap to an old anchor. Persist only corroborated observations.
++                approach = null
+                 anchor = sample
+                 candidate = null; initialPrevious = null; coldMotionOrigin = null
+                 stationary = null; restCandidate = null; stationaryConfirmed = false
+@@ -103,6 +107,7 @@
+                 else -> listOf(sample)
+             }
+             val moving = trustedMoving || coherentStart || accumulatedOrigin != null
++            approach = accepted.getOrNull(accepted.lastIndex-1)
+             anchor = sample; candidate = null; initialPrevious = null; coldMotionOrigin = null; needsSegment = false
+             clearSlowEvidence()
+             stationary = if (moving) null else sample
+@@ -262,6 +267,38 @@
+             delta >= firstDistance + max(2.0,step*0.45)
+     }
+ 
++    // Recover v66 continuity for short outages only when the measured course
++    // and speed support it. Long gaps, pauses and sharp turns stay separate.
++    private fun supportedDrive(a: Sample, b: Sample, next: Sample?): Boolean {
++        val dt = b.point.time - a.point.time
++        if (dt !in 10_000L..20_000L || !trustedSpeed(a) || !plausible(a,b)) return false
++        val speed = a.speed?.toDouble() ?: return false
++        val length = distance(a.point,b.point)
++        if (speed < 4.0 || length > 301.0) return false
++        val mean = length * 1000.0 / dt
++        fun matches(v: Double) = kotlin.math.abs(v - mean) <= max(2.0,mean * .30)
++        if (!matches(speed)) return false
++        fun course(p: TrackPoint, q: TrackPoint): Double {
++            val east = (q.lon-p.lon) * kotlin.math.cos(Math.toRadians((p.lat+q.lat)*.5))
++            return Math.toDegrees(kotlin.math.atan2(east,q.lat-p.lat))
++        }
++        val heading = course(a.point,b.point)
++        fun aligned(deg: Double) = deg.isFinite() &&
++            kotlin.math.abs(Math.IEEEremainder(deg-heading,360.0)) <= 15.0
++        val before = approach ?: return false
++        if (a.point.time-before.point.time !in 1L..7_000L ||
++            distance(before.point,a.point) < max(12.0,(before.point.accuracy+a.point.accuracy).toDouble()) ||
++            !aligned(course(before.point,a.point))) return false
++        if (a.bearing?.let { !aligned(it.toDouble()) } == true ||
++            b.bearing?.let { !aligned(it.toDouble()) } == true) return false
++        if (trustedSpeed(b)) return matches(checkNotNull(b.speed).toDouble())
++        if (next == null || trustedStill(b)) return false
++        val elapsed = next.point.time-b.point.time
++        val step = distance(b.point,next.point)
++        return elapsed in 1L..7_000L && step >= max(12.0,(next.point.accuracy+b.point.accuracy).toDouble()) &&
++            aligned(course(b.point,next.point)) && matches(step * 1000.0 / elapsed)
++    }
++
+     private fun commitMovement(points: List<Sample>, split: Boolean): Result {
+         previousCandidate = null
+         val last = checkNotNull(anchor)
+@@ -277,7 +314,10 @@
+         }
+         // Do not reveal or count a long straight shortcut across missing observations.
+         val unsupported = !split && first.point.time-last.point.time >= 10_000L &&
+-            distance(last.point,first.point) >= 80.0 && stationary == null
++            distance(last.point,first.point) >= 80.0 && stationary == null &&
++            !supportedDrive(last,first,points.getOrNull(1))
++        approach = if (points.size > 1) points[points.lastIndex-1]
++            else if (split || unsupported) null else last
+         anchor = points.last(); candidate = null; stationary = null; restCandidate = null; stationaryConfirmed = false; needsSegment = false
+         clearSlowEvidence()
+         return Result(if (departure == null) points else listOf(departure)+points,
+diff -Naur a/app/src/test/java/com/earthunlock/app/DriveComparisonTest.kt b/app/src/test/java/com/earthunlock/app/DriveComparisonTest.kt
+--- a/app/src/test/java/com/earthunlock/app/DriveComparisonTest.kt	1970-01-01 09:00:00.000000000 +0900
++++ b/app/src/test/java/com/earthunlock/app/DriveComparisonTest.kt	2026-12-16 23:08:52.672020684 +0900
+@@ -0,0 +1,50 @@
++package com.earthunlock.app
++
++import org.junit.Assert.*
++import org.junit.Test
++
++class DriveComparisonTest {
++    private fun p(x:Int, t:Int, y:Int=0) = TrackPoint(y/111195.0,x/111195.0,4f,1700000000000L+t*1000L)
++    private fun drive() = PreciseMovementFilter().also { f ->
++        for (i in 0..2) f.accept(PreciseMovementFilter.Sample(p(30*i-60,3*i),10f,.2f))
++    }
++    @Test fun identicalMeasuredDriveComparedAcrossThreeVersions() {
++        for (v in listOf(9,12,15)) for (gap in listOf(10,12,15,20)) {
++            val a=Filter66(); val b=Filter71(); val c=PreciseMovementFilter()
++            for(t in listOf(0,3,6,6+gap)) {
++                val point=p((t-6)*v,t)
++                val r66=a.accept(Filter66.Sample(point,v.toFloat(),.2f))
++                val r71=b.accept(Filter71.Sample(point,v.toFloat(),.2f))
++                val r72=c.accept(PreciseMovementFilter.Sample(point,v.toFloat(),.2f))
++                if (t>6) {
++                    assertTrue(r66.moving && r71.moving && r72.moving)
++                    assertFalse(r66.startsSegment); assertTrue(r71.startsSegment)
++                    assertFalse(r72.startsSegment)
++                    assertEquals(listOf(point),r72.points.map { it.point })
++                }
++            }
++        }
++    }
++    @Test fun shortOutageWithUnknownReturnSpeedNeedsNextLeg() {
++        val f=drive()
++        val b=PreciseMovementFilter.Sample(p(120,18))
++        val c=PreciseMovementFilter.Sample(p(150,21),10f,.2f)
++        assertTrue(f.accept(b).points.isEmpty())
++        val r=f.accept(c)
++        assertFalse(r.startsSegment); assertEquals(listOf(b,c),r.points)
++    }
++    @Test fun inconsistentOrStaleObservationsStaySplit() {
++        for(b in listOf(PreciseMovementFilter.Sample(p(120,18),10f,.2f,0f),
++            PreciseMovementFilter.Sample(p(120,18),18f,.2f),
++            PreciseMovementFilter.Sample(p(210,27),10f,.2f),
++            PreciseMovementFilter.Sample(p(0,18,120),10f,.2f))) {
++            assertTrue(drive().accept(b).startsSegment)
++        }
++    }
++    @Test fun standbyAndTwentyMinuteStopNeverFilled() {
++        val f=drive(); f.pause()
++        val b=PreciseMovementFilter.Sample(p(120,1206),10f,.2f)
++        val r=f.accept(b)
++        assertTrue(r.startsSegment); assertEquals(listOf(b),r.points)
++    }
++}
