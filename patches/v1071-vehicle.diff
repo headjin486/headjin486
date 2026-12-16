@@ -14,7 +14,7 @@ diff -Naur a/app/build.gradle.kts b/app/build.gradle.kts
      testBuildType = "release"
 diff -Naur a/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt b/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt
 --- a/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt	2026-12-16 00:07:06.000000000 +0900
-+++ b/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt	2026-12-16 14:08:55.074294639 +0900
++++ b/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt	2026-12-16 14:10:17.187751704 +0900
 @@ -56,6 +56,14 @@
      private val movementFilter = PreciseMovementFilter()
      private val standbyWalkingWake = StandbyWalkingWake()
@@ -30,19 +30,37 @@ diff -Naur a/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt b/
      private var requestGeneration = 0
      private var processingPreciseBatch = false
      private var deferredFastRequest = false
-@@ -140,7 +148,10 @@
+@@ -64,6 +72,7 @@
+     private var currentFix: CancellationTokenSource? = null
+     private var sensors: SensorManager? = null
+     private var significantMotion: Sensor? = null
++    private var recentWakeFix: android.location.Location? = null
+     private var lowPowerBaseline: android.location.Location? = null
+     private var lastPreciseFix: android.location.Location? = null
+     private var lastDeliveredNanos = 0L
+@@ -140,7 +149,12 @@
                  val walkingHint = standbyWalkingWake.accept(loc.elapsedRealtimeNanos/1_000_000L, loc.accuracy,
                      if (loc.hasSpeed()) loc.speed else null,
                      if (loc.hasSpeedAccuracy()) loc.speedAccuracyMetersPerSecond else null)
 -                if (speedHint || walkingHint || (old != null && old.distanceTo(loc) >
-+                val vehicleHint = old != null && TrackingPowerPolicy.earlyDeparture(
-+                    old.accuracy, loc.accuracy, old.distanceTo(loc),
-+                    (loc.elapsedRealtimeNanos-old.elapsedRealtimeNanos)/1_000_000L)
++                val recent = recentWakeFix ?: old
++                val vehicleHint = recent != null && TrackingPowerPolicy.earlyDeparture(
++                    recent.accuracy, loc.accuracy, recent.distanceTo(loc),
++                    (loc.elapsedRealtimeNanos-recent.elapsedRealtimeNanos)/1_000_000L)
++                if (loc.accuracy in 0f..10f) recentWakeFix = android.location.Location(loc)
 +                if (speedHint || walkingHint || vehicleHint || (old != null && old.distanceTo(loc) >
                          maxOf(20f, 0.65f*(old.accuracy + loc.accuracy)))) beginPrecision(probe = false)
                  else if (old == null) lowPowerBaseline = android.location.Location(loc)
              } else standbyWalkingWake.reset()
-@@ -326,10 +337,26 @@
+@@ -306,6 +320,7 @@
+     private fun enterStandby() {
+         if (stopping.get() || !isRunning) return
+         movementFilter.pause()
++        recentWakeFix = null
+         standbyWalkingWake.reset()
+         val armed = significantMotion?.let { sensors?.requestTriggerSensor(motionListener,it) } == true
+         power.rest(now(),armed)
+@@ -326,10 +341,26 @@
          val generation = ++requestGeneration
          precisionRenewAt = if (precise) now()+80_000L else Long.MAX_VALUE
          currentFix?.cancel(); currentFix = null
@@ -71,7 +89,7 @@ diff -Naur a/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt b/
              }
          }
          callback = next
-@@ -378,6 +405,7 @@
+@@ -378,6 +409,7 @@
      private fun cancelLocationWork() {
          handler.removeCallbacks(powerCheck)
          requestGeneration++
