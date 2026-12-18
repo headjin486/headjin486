@@ -74,7 +74,7 @@ diff -ruN a/app/src/main/java/com/earthunlock/app/MainActivity.kt b/app/src/main
          if (::map.isInitialized) {
 diff -ruN a/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt b/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt
 --- a/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt	2026-12-17 09:50:38.000000000 +0900
-+++ b/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt	2026-12-18 16:23:41.111677667 +0900
++++ b/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt	2026-12-18 16:28:37.675368963 +0900
 @@ -103,6 +103,13 @@
              anchor = sample; candidate = null; initialPrevious = null; coldMotionOrigin = null; needsSegment = false
              clearSlowEvidence()
@@ -89,6 +89,15 @@ diff -ruN a/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt b/app
              if (moving) movingUntil = p.time + 12_000
              return Result(accepted,moving,true)
          }
+@@ -156,7 +163,7 @@
+         // After a real long stop, test first-leg coherence from the observed
+         // parking point when available, not a previous noisy/stale trip point.
+         val recentRest = stationary?.takeIf { b.point.time-it.point.time in 1L..20_000L &&
+-            TrackMath.isNearbyDepartureAnchor(a.point,it.point) }
++            (it === a || TrackMath.isNearbyDepartureAnchor(a.point,it.point)) }
+         val base = if (gap) recentRest ?: a else a
+         // A car may turn immediately after a signal or parking stop. The old
+         // straight-line progress test can drop the first real fix at that bend.
 diff -ruN a/app/src/main/java/com/earthunlock/app/RouteDisplay.kt b/app/src/main/java/com/earthunlock/app/RouteDisplay.kt
 --- a/app/src/main/java/com/earthunlock/app/RouteDisplay.kt	1970-01-01 09:00:00.000000000 +0900
 +++ b/app/src/main/java/com/earthunlock/app/RouteDisplay.kt	2026-12-18 16:23:41.113237060 +0900
