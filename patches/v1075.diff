@@ -1,0 +1,248 @@
+diff -ruN a/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt b/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt
+--- a/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt	2026-12-17 09:50:38.000000000 +0900
++++ b/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt	2026-12-18 16:22:56.007472410 +0900
+@@ -26,6 +26,7 @@
+ class LocationTrackingService : Service() {
+     companion object {
+         const val ACTION_TRACK_UPDATED = "com.earthunlock.app.TRACK_UPDATED"
++        const val EXTRA_EDGE = "saved_edge"
+         const val EXTRA_LAT = "latitude"
+         const val EXTRA_LON = "longitude"
+         const val EXTRA_BEARING = "bearing_degrees"
+@@ -229,6 +230,11 @@
+                         sendBroadcast(Intent(ACTION_TRACK_UPDATED).setPackage(packageName).apply {
+                             putExtra(EXTRA_LAT,loc.latitude); putExtra(EXTRA_LON,loc.longitude)
+                             putExtra(EXTRA_BEARING,bearing)
++                            // Only the exact edge just committed, never a link across a split.
++                            if (!split && previous != null) {
++                                putExtra(EXTRA_EDGE, doubleArrayOf(previous.latitude, previous.longitude,
++                                    previous.time.toDouble(), loc.latitude, loc.longitude, loc.time.toDouble()))
++                            }
+                         })
+                     } catch (error: Exception) {
+                         android.util.Log.w("MyEarthTracking","persistFailed=" + error.javaClass.simpleName)
+diff -ruN a/app/src/main/java/com/earthunlock/app/MainActivity.kt b/app/src/main/java/com/earthunlock/app/MainActivity.kt
+--- a/app/src/main/java/com/earthunlock/app/MainActivity.kt	2026-12-17 09:50:38.000000000 +0900
++++ b/app/src/main/java/com/earthunlock/app/MainActivity.kt	2026-12-18 16:24:10.823905842 +0900
+@@ -139,6 +139,12 @@
+     private val trackingReceiver = object : BroadcastReceiver() {
+         override fun onReceive(context: Context?, intent: Intent?) {
+             if (intent?.getBooleanExtra("modeChanged", false) == true) { refreshTrackingStatus(); return }
++            if (routeVisible && routeScreenVisible && this@MainActivity::todayRoute.isInitialized) {
++                intent?.getDoubleArrayExtra(LocationTrackingService.EXTRA_EDGE)?.let { edge ->
++                    todayRoute.live.add(edge)
++                    map.invalidate()
++                }
++            }
+             val now = android.os.SystemClock.elapsedRealtime()
+             if (now - lastLiveFogRefreshAt >= 10_000L) {
+                 lastLiveFogRefreshAt = now
+@@ -458,6 +464,7 @@
+                 getSharedPreferences("app_settings", MODE_PRIVATE).edit().putBoolean("today_route_visible", checked).apply()
+                 routeReadGeneration++
+                 if (::todayRoute.isInitialized) {
++                    todayRoute.live.clear()
+                     todayRoute.segments = emptyList()
+                     map.invalidate()
+                     if (checked) refreshTodayRoute()
+@@ -1499,15 +1506,17 @@
+         routeReadPending = true
+         lastRouteRefresh = android.os.SystemClock.elapsedRealtime()
+         val generation = routeReadGeneration
++        val through = todayRoute.live.through
+         val zone = java.time.ZoneId.systemDefault()
+         val date = java.time.LocalDate.now(zone)
+         try {
+             refreshExecutor.execute {
+-                val segments = runCatching { store.timelineDay(date, zone).segments }.getOrNull()
++                val segments = runCatching { store.timelineDay(date, zone).segments.map { RouteDisplay.smooth(it) } }.getOrNull()
+                 runOnUiThread {
+                     routeReadPending = false
+                     if (!activityShuttingDown.get() && routeScreenVisible && routeVisible &&
+                         generation == routeReadGeneration && segments != null) {
++                        todayRoute.live.acknowledge(through)
+                         todayRoute.segments = segments
+                         map.invalidate()
+                     }
+@@ -1807,6 +1816,7 @@
+     }
+     override fun onPause() {
+         routeScreenVisible = false
++        if (::todayRoute.isInitialized) todayRoute.live.clear()
+         routeReadGeneration++
+         restoreAttempted = false
+         if (::map.isInitialized) {
+diff -ruN a/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt b/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt
+--- a/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt	2026-12-17 09:50:38.000000000 +0900
++++ b/app/src/main/java/com/earthunlock/app/PreciseMovementFilter.kt	2026-12-18 16:23:41.111677667 +0900
+@@ -103,6 +103,13 @@
+             anchor = sample; candidate = null; initialPrevious = null; coldMotionOrigin = null; needsSegment = false
+             clearSlowEvidence()
+             stationary = if (moving) null else sample
++            // A cold start can already contain the two precise parking observations.
++            // Retain the same evidence required by the normal departure-bend path.
++            if (!moving && trustedStill(first) && trustedStill(sample) &&
++                step <= 4.0 && p.time-first.point.time in 1L..20_000L) {
++                restCandidate = sample
++                stationaryConfirmed = true
++            }
+             if (moving) movingUntil = p.time + 12_000
+             return Result(accepted,moving,true)
+         }
+diff -ruN a/app/src/main/java/com/earthunlock/app/RouteDisplay.kt b/app/src/main/java/com/earthunlock/app/RouteDisplay.kt
+--- a/app/src/main/java/com/earthunlock/app/RouteDisplay.kt	1970-01-01 09:00:00.000000000 +0900
++++ b/app/src/main/java/com/earthunlock/app/RouteDisplay.kt	2026-12-18 16:23:41.113237060 +0900
+@@ -0,0 +1,54 @@
++package com.earthunlock.app
++
++import kotlin.math.*
++
++/** UI-thread only. Acknowledge only edges known before a successful DB read. */
++internal class LiveEdges {
++    val edges = ArrayDeque<List<TrackPoint>>()
++    var through = 0L
++        private set
++    fun add(raw: DoubleArray) {
++        if (raw.size != 6 || raw.any { !it.isFinite() }) return
++        fun point(i: Int) = TrackPoint(raw[i], raw[i+1], 0f, raw[i+2].toLong())
++        val a = point(0)
++        val b = point(3)
++        if (!TrackMath.isValidFix(a.lat,a.lon,a.accuracy,a.time) ||
++            !TrackMath.isValidFix(b.lat,b.lon,b.accuracy,b.time) ||
++            TrackMath.validSegmentDistanceMeters(a,b) <= 0.0) return
++        if (edges.size >= 64) edges.removeFirst()
++        edges.addLast(listOf(a,b))
++        through++
++    }
++    fun acknowledge(snapshot: Long) {
++        while (edges.isNotEmpty() && through - edges.size < snapshot) edges.removeFirst()
++    }
++    fun clear() = edges.clear()
++}
++
++/** Work on a single display segment. No changes to storage, distance or revealed area. */
++internal object RouteDisplay {
++    fun smooth(points: List<TrackPoint>): List<TrackPoint> {
++        if (points.size < 3) return points
++        val out = points.toMutableList()
++        for (i in 1 until points.lastIndex) {
++            val a = points[i-1]; val b = points[i]; val c = points[i+1]
++            if (b.time-a.time !in 1L..10_000L || c.time-b.time !in 1L..10_000L ||
++                abs(a.lon-b.lon) > 1 || abs(b.lon-c.lon) > 1 || abs(b.lat) > 85) continue
++            val north = 111195.0
++            val east = north*cos(Math.toRadians(b.lat))
++            val x = (b.lon-a.lon)*east; val y = (b.lat-a.lat)*north
++            val u = (c.lon-b.lon)*east; val v = (c.lat-b.lat)*north
++            val dot = x*u+y*v
++            val cross = x*v-y*u
++            // At most 15 degrees of deflection. Keep slow turns and short steps intact.
++            if (dot <= 0 || abs(cross) > 0.267949*dot || x*x+y*y < 64 || u*u+v*v < 64) continue
++            val dx = x+u; val dy = y+v
++            val length2 = dx*dx+dy*dy
++            if (cross*cross > 6.25*length2) continue
++            // Move halfway to the chord, never more than 1.25 m.
++            val f = cross/(2*length2)
++            out[i] = b.copy(lat=b.lat+dx*f/north, lon=b.lon-dy*f/east)
++        }
++        return out
++    }
++}
+diff -ruN a/app/src/main/java/com/earthunlock/app/TimelineActivity.kt b/app/src/main/java/com/earthunlock/app/TimelineActivity.kt
+--- a/app/src/main/java/com/earthunlock/app/TimelineActivity.kt	2026-12-17 09:50:38.000000000 +0900
++++ b/app/src/main/java/com/earthunlock/app/TimelineActivity.kt	2026-12-18 16:23:41.108782047 +0900
+@@ -403,7 +403,8 @@
+         pending = worker.submit {
+             try {
+                 val summary = cached ?: store.timelineMonth(requestedMonth, requestedZone)
+-                val detail = store.timelineDay(requestedDate, requestedZone)
++                val raw = store.timelineDay(requestedDate, requestedZone)
++                val detail = raw.copy(segments = raw.segments.map { RouteDisplay.smooth(it) })
+                 runOnUiThread {
+                     if (id != generation || isFinishing || isDestroyed) return@runOnUiThread
+                     days = if (detail.summary != null) summary + (requestedDate to detail.summary) else summary - requestedDate
+diff -ruN a/app/src/main/java/com/earthunlock/app/TimelineRouteOverlay.kt b/app/src/main/java/com/earthunlock/app/TimelineRouteOverlay.kt
+--- a/app/src/main/java/com/earthunlock/app/TimelineRouteOverlay.kt	2026-12-17 09:50:38.000000000 +0900
++++ b/app/src/main/java/com/earthunlock/app/TimelineRouteOverlay.kt	2026-12-18 16:22:56.012964546 +0900
+@@ -15,6 +15,7 @@
+ /** Date-only soft fog preview. Stroke is a visual route highlight, not a calculated area. */
+ internal class TimelineRouteOverlay(private val density: Float, private val dateFog: Boolean = true) : Overlay() {
+     var segments: List<List<TrackPoint>> = emptyList()
++    val live = LiveEdges()
+     private val dim = Paint().apply { color = Color.argb(195, 34, 54, 80) }
+     private val erase = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+         xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
+@@ -35,10 +36,10 @@
+     private val point = Point()
+     private val geo = GeoPoint(0.0, 0.0)
+     override fun draw(canvas: Canvas, mapView: MapView, shadow: Boolean) {
+-        if (shadow || segments.isEmpty() || mapView.width <= 0 || mapView.height <= 0) return
++        if (shadow || (segments.isEmpty() && live.edges.isEmpty()) || mapView.width <= 0 || mapView.height <= 0) return
+         val projection = mapView.projection
+         path.rewind()
+-        for (segment in segments) {
++        fun addSegment(segment: List<TrackPoint>) {
+             var previousX: Int? = null
+             for (fix in segment) {
+                 geo.setCoords(fix.lat.coerceIn(-85.0511, 85.0511), fix.lon)
+@@ -52,6 +53,8 @@
+                 previousX = point.x
+             }
+         }
++        for (segment in segments) addSegment(segment)
++        for (edge in live.edges) addSegment(edge)
+         val w = mapView.width.toFloat(); val h = mapView.height.toFloat()
+         if (dateFog) {
+             val saved = canvas.saveLayer(0f, 0f, w, h, null)
+diff -ruN a/app/src/test/java/com/earthunlock/app/Route75Test.kt b/app/src/test/java/com/earthunlock/app/Route75Test.kt
+--- a/app/src/test/java/com/earthunlock/app/Route75Test.kt	1970-01-01 09:00:00.000000000 +0900
++++ b/app/src/test/java/com/earthunlock/app/Route75Test.kt	2026-12-18 16:23:41.113701451 +0900
+@@ -0,0 +1,49 @@
++package com.earthunlock.app
++
++import org.junit.Assert.*
++import org.junit.Test
++
++class Route75Test {
++    private fun pt(x:Int,y:Int,t:Int) = TrackPoint(y/111195.0,x/111195.0,3f,1700000000000L+t*1000L)
++    private fun still(t:Int) = PreciseMovementFilter.Sample(pt(0,0,t),0f,.2f)
++    @Test fun twoMeasuredStillFixesThenTurnKeepFirstLeg() {
++        val f=PreciseMovementFilter()
++        f.accept(still(0)); f.accept(still(3))
++        val b=PreciseMovementFilter.Sample(pt(10,0,6))
++        val c=PreciseMovementFilter.Sample(pt(10,10,9))
++        assertTrue(f.accept(b).points.isEmpty())
++        assertEquals(listOf(b,c),f.accept(c).points)
++    }
++    @Test fun noJumpBackOrUnconfirmedBend() {
++        for (confirmed in listOf(false,true)) {
++            val f=PreciseMovementFilter()
++            f.accept(if (confirmed) still(0) else PreciseMovementFilter.Sample(pt(0,0,0)))
++            f.accept(still(3))
++            f.accept(PreciseMovementFilter.Sample(pt(10,0,6)))
++            assertTrue(f.accept(PreciseMovementFilter.Sample(pt(if(confirmed) 0 else 10,if(confirmed) 0 else 10,9))).points.isEmpty())
++        }
++    }
++    @Test fun straightDisplayOnly() {
++        val raw=listOf(pt(0,0,0),pt(20,2,3),pt(40,0,6))
++        val out=RouteDisplay.smooth(raw)
++        assertEquals(1.0,out[1].lat*111195,0.001)
++        assertEquals(pt(20,2,3),raw[1])
++        assertEquals(raw.first(),out.first()); assertEquals(raw.last(),out.last())
++        for (c in listOf(pt(20,20,6),pt(40,0,120),pt(0,0,6))) {
++            val bend=raw.take(2)+c
++            assertEquals(bend,RouteDisplay.smooth(bend))
++        }
++    }
++    @Test fun noLinkAcrossGapsAndNoLossDuringRead() {
++        val live=LiveEdges()
++        fun edge(t:Long) = doubleArrayOf(0.0,0.0,t.toDouble(),0.0,.0001,t+3000.0)
++        live.add(edge(1000)); val mark=live.through
++        live.add(edge(5000)); live.acknowledge(mark)
++        assertEquals(5000L,live.edges.first().first().time)
++        live.add(edge(9000).apply { this[5]=150000.0 })
++        assertEquals(1,live.edges.size)
++        repeat(100) { live.add(edge(10000L+it*3000L)) }
++        assertEquals(64,live.edges.size)
++        live.acknowledge(live.through); assertTrue(live.edges.isEmpty())
++    }
++}
