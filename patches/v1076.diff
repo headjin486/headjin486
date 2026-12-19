@@ -66,8 +66,8 @@ diff -ruN checked75/app/src/main/java/com/earthunlock/app/FirebaseBackupManager.
              } else {
 diff -ruN checked75/app/src/main/java/com/earthunlock/app/FirstRunSetupPanel.kt v76/app/src/main/java/com/earthunlock/app/FirstRunSetupPanel.kt
 --- checked75/app/src/main/java/com/earthunlock/app/FirstRunSetupPanel.kt	2026-12-18 07:30:42.000000000 +0900
-+++ v76/app/src/main/java/com/earthunlock/app/FirstRunSetupPanel.kt	2026-12-19 22:35:37.116499487 +0900
-@@ -1,165 +1,220 @@
++++ v76/app/src/main/java/com/earthunlock/app/FirstRunSetupPanel.kt	2026-12-19 22:39:02.937906381 +0900
+@@ -1,165 +1,228 @@
  package com.earthunlock.app
  
 -import android.content.Context
@@ -127,40 +127,6 @@ diff -ruN checked75/app/src/main/java/com/earthunlock/app/FirstRunSetupPanel.kt 
 -            setColor(fill)
 -            cornerRadius = dp(radius).toFloat()
 -            setStroke(dp(1), stroke)
--        }
--
--    private fun label(value: CharSequence, size: Float, color: Int, bold: Boolean = false) =
--        TextView(context).apply {
--            text = value
--            textSize = size
--            setTextColor(color)
--            if (bold) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
--            includeFontPadding = false
--        }
--
--    private fun actionButton(title: CharSequence, primary: Boolean = false, click: () -> Unit) =
--        Button(context).apply {
--            text = title
--            isAllCaps = false
--            textSize = if (primary) 16f else 13f
--            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
--            setTextColor(Color.WHITE)
--            setPadding(dp(12), dp(5), dp(12), dp(5))
--            minHeight = dp(48)
--            minimumHeight = dp(48)
--            minWidth = 0
--            minimumWidth = 0
--            backgroundTintList = null
--            stateListAnimator = null
--            val fill = if (primary) Color.rgb(0, 94, 164) else Color.rgb(42, 66, 79)
--            background = RippleDrawable(ColorStateList.valueOf(Color.argb(40, 255, 255, 255)),
--                shape(fill, if (primary) 26 else 15), null)
--            setOnClickListener { click() }
--        }
--
--    private fun narrowWidth(): Int {
--        val available = resources.configuration.screenWidthDp
--        return if (available > 640) dp(600) else LayoutParams.MATCH_PARENT
 +    private val a: Activity,
 +    private val start: () -> Unit,
 +    private val restored: () -> Unit,
@@ -171,41 +137,7 @@ diff -ruN checked75/app/src/main/java/com/earthunlock/app/FirstRunSetupPanel.kt 
 +        const val LOCATION = 110
 +        const val NOTIFY = 111
 +        const val BACKGROUND = 112
-     }
--
--    init {
--        orientation = VERTICAL
--        gravity = Gravity.CENTER_HORIZONTAL
--        setBackgroundColor(navy)
--        isClickable = true
--        elevation = dp(12).toFloat()
--        val scroll = ScrollView(context).apply {
--            isFillViewport = true
--            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
--        }
--        addView(scroll, LayoutParams(narrowWidth(), 0, 1f))
--
--        val body = LinearLayout(context).apply {
--            orientation = VERTICAL
--            setPadding(dp(20), dp(18), dp(20), dp(12))
--        }
--        scroll.addView(body, FrameLayout.LayoutParams(-1, -2))
--        body.addView(label("MY EARTH  ·  " + context.getString(R.string.setup_brand), 12f, lime, true))
--        body.addView(label(context.getString(R.string.setup_title), 25f, white, true),
--            LayoutParams(-1, -2).apply { topMargin = dp(8) })
--        body.addView(label(context.getString(R.string.setup_intro), 14f, muted),
--            LayoutParams(-1, -2).apply { topMargin = dp(6) })
--        progress = label("", 13f, lime, true)
--        body.addView(progress, LayoutParams(-1, -2).apply { topMargin = dp(13); bottomMargin = dp(2) })
--        google = step(body, "01", R.string.setup_google, R.string.setup_google_body, onGoogle)
--        backup = step(body, "02", R.string.setup_backup, R.string.setup_backup_body, onBackup)
--        location = step(body, "03", R.string.setup_location, R.string.setup_location_body, onLocation)
--        resume = step(body, "04", R.string.setup_resume, R.string.setup_resume_body, onResume)
--
--        val footer = LinearLayout(context).apply {
--            orientation = VERTICAL
--            setPadding(dp(20), dp(8), dp(20), dp(14))
--            setBackgroundColor(navy)
++    }
 +    private var dialog: BrandDialog? = null
 +    private var closed = false
 +    private val alive get() = !closed && !a.isFinishing && !a.isDestroyed
@@ -221,7 +153,19 @@ diff -ruN checked75/app/src/main/java/com/earthunlock/app/FirstRunSetupPanel.kt 
 +    }
 +    private fun end() {
 +        if (!alive) return
-+        if (!FirstRunSetup.complete(a)) { toast(R.string.setup_save_failed); return }
++        if (!FirstRunSetup.complete(a)) {
++            ask(R.string.setup_finish,a.getString(R.string.setup_save_failed),R.string.guide_retry,
++                R.string.design_setup_later,::end,{ close(); completed() })
++            return
+         }
+-
+-    private fun label(value: CharSequence, size: Float, color: Int, bold: Boolean = false) =
+-        TextView(context).apply {
+-            text = value
+-            textSize = size
+-            setTextColor(color)
+-            if (bold) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+-            includeFontPadding = false
 +        close()
 +        completed()
 +    }
@@ -244,7 +188,9 @@ diff -ruN checked75/app/src/main/java/com/earthunlock/app/FirstRunSetupPanel.kt 
 +                if (RecordingResume.enabled(a)) end() else auto()
 +            } else location()
 +            "location" -> location()
-+            "autoSettings" -> auto()
++            "autoSettings" -> if (RecordingResume.backgroundLocation(a) &&
++                RecordingResume.notificationsVisible(a) && RecordingResume.requested(a)) finishAuto()
++                else if (RecordingResume.requested(a)) auto() else location()
 +            "locationSettings" -> location()
 +            "sync" -> if (signedIn() && FirebaseBackupManager.isTimelineEnabled(a)) sync() else welcome()
 +            else -> when {
@@ -254,22 +200,26 @@ diff -ruN checked75/app/src/main/java/com/earthunlock/app/FirstRunSetupPanel.kt 
 +                else -> welcome()
 +            }
          }
--        addView(footer, LayoutParams(narrowWidth(), -2))
--        footer.addView(actionButton(context.getString(R.string.design_setup_title), true, onRecommended),
--            LayoutParams(-1, dp(52)))
--        footer.addView(actionButton(context.getString(R.string.setup_finish), false, onFinish),
--            LayoutParams(-1, dp(48)).apply { topMargin = dp(8) })
--        footer.addView(label(context.getString(R.string.setup_skip_note), 12f, muted).apply {
--            gravity = Gravity.CENTER
--        }, LayoutParams(-1, -2).apply { topMargin = dp(8) })
-     }
 -
--    private fun step(parent: LinearLayout, number: String, title: Int, description: Int, click: () -> Unit): Step {
--        val row = LinearLayout(context).apply {
--            orientation = HORIZONTAL
--            gravity = Gravity.CENTER_VERTICAL
--            setPadding(dp(12), dp(11), dp(12), dp(11))
--            background = shape(cardFill, 18, border)
+-    private fun actionButton(title: CharSequence, primary: Boolean = false, click: () -> Unit) =
+-        Button(context).apply {
+-            text = title
+-            isAllCaps = false
+-            textSize = if (primary) 16f else 13f
+-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+-            setTextColor(Color.WHITE)
+-            setPadding(dp(12), dp(5), dp(12), dp(5))
+-            minHeight = dp(48)
+-            minimumHeight = dp(48)
+-            minWidth = 0
+-            minimumWidth = 0
+-            backgroundTintList = null
+-            stateListAnimator = null
+-            val fill = if (primary) Color.rgb(0, 94, 164) else Color.rgb(42, 66, 79)
+-            background = RippleDrawable(ColorStateList.valueOf(Color.argb(40, 255, 255, 255)),
+-                shape(fill, if (primary) 26 else 15), null)
+-            setOnClickListener { click() }
++    }
 +    private fun welcome(error: Boolean = false) {
 +        ask(R.string.guide_welcome, a.getString(if (error) R.string.guide_login_fail else R.string.guide_intro),
 +            R.string.guide_google, R.string.guide_local, {
@@ -292,7 +242,8 @@ diff -ruN checked75/app/src/main/java/com/earthunlock/app/FirstRunSetupPanel.kt 
 +            // Never switch an existing backup account from this screen.
 +            if (FirebaseBackupManager.isEnabled(a)) { location(); return }
 +            val attempt = ++token
-+            waiting(R.string.guide_login_wait) { welcome() }
++            dialog = BrandDialog.Builder(a).setTitle(R.string.guide_wait)
++                .setMessage(R.string.guide_login_wait).show().apply { setCancelable(false) }
 +            auth.signInWithCredential(GoogleAuthProvider.getCredential(id,null))
 +                .addOnCompleteListener { task ->
 +                    if (alive && attempt == token) {
@@ -334,19 +285,21 @@ diff -ruN checked75/app/src/main/java/com/earthunlock/app/FirstRunSetupPanel.kt 
 +                }
 +            }
          }
--        parent.addView(row, LayoutParams(-1, -2).apply { topMargin = dp(9) })
--        row.addView(label(number, 12f, lime, true),
--            LayoutParams(dp(29), -2).apply { marginEnd = dp(4) })
--        val text = LinearLayout(context).apply { orientation = VERTICAL }
--        row.addView(text, LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
--        text.addView(label(context.getString(title), 15f, navy, true))
--        text.addView(label(context.getString(description), 12f, Color.rgb(48, 69, 92)),
--            LayoutParams(-1, -2).apply { topMargin = dp(4) })
--        val status = label("", 12f, navy, true)
--        text.addView(status, LayoutParams(-1, -2).apply { topMargin = dp(5) })
--        val button = actionButton(context.getString(R.string.setup_action), click = click).apply {
--            contentDescription = context.getString(title) + " · " + context.getString(R.string.setup_action)
-+    }
+-
+-    private fun narrowWidth(): Int {
+-        val available = resources.configuration.screenWidthDp
+-        return if (available > 640) dp(600) else LayoutParams.MATCH_PARENT
+     }
+-
+-    init {
+-        orientation = VERTICAL
+-        gravity = Gravity.CENTER_HORIZONTAL
+-        setBackgroundColor(navy)
+-        isClickable = true
+-        elevation = dp(12).toFloat()
+-        val scroll = ScrollView(context).apply {
+-            isFillViewport = true
+-            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
 +    private fun location() {
 +        mark("location")
 +        ask(R.string.guide_record,a.getString(R.string.guide_location),R.string.agree_start,
@@ -362,17 +315,18 @@ diff -ruN checked75/app/src/main/java/com/earthunlock/app/FirstRunSetupPanel.kt 
 +    private fun record() {
 +        if (!a.getSharedPreferences("my_earth_privacy",Activity.MODE_PRIVATE)
 +                .getBoolean("location_disclosure_accepted_v1",false)) { location(); return }
++        if (a.isFinishing || a.isDestroyed) return
 +        if (!RecordingResume.fineLocation(a) || !RecordingResume.locationEnabled(a)) {
 +            ask(R.string.setup_location,a.getString(R.string.guide_denied),R.string.open_app_settings,
 +                R.string.setup_finish, { goSettings(false) },::end)
 +            return
 +        }
-+        if (!LocationTrackingService.isRunning && !RecordingResume.requested(a)) start()
++        if (!LocationTrackingService.isRunning) start()
 +        if (!RecordingResume.requested(a)) { location(); return }
-+        mark("resume")
 +        auto()
 +    }
 +    private fun auto() {
++        mark("resume")
 +        ask(R.string.guide_auto,a.getString(R.string.guide_auto_text),
 +            R.string.guide_auto_yes,R.string.design_setup_later, {
 +                if (Build.VERSION.SDK_INT >= 33 && !RecordingResume.notificationsVisible(a))
@@ -391,17 +345,59 @@ diff -ruN checked75/app/src/main/java/com/earthunlock/app/FirstRunSetupPanel.kt 
 +            ask(R.string.resume_title,a.getString(R.string.resume_permission_instructions,label),
 +                R.string.resume_settings,R.string.design_setup_later,{ goSettings(true) },::end)
          }
--        row.addView(button, LayoutParams(-2, -2))
--        return Step(status, button)
+-        addView(scroll, LayoutParams(narrowWidth(), 0, 1f))
+-
+-        val body = LinearLayout(context).apply {
+-            orientation = VERTICAL
+-            setPadding(dp(20), dp(18), dp(20), dp(12))
+-        }
+-        scroll.addView(body, FrameLayout.LayoutParams(-1, -2))
+-        body.addView(label("MY EARTH  ·  " + context.getString(R.string.setup_brand), 12f, lime, true))
+-        body.addView(label(context.getString(R.string.setup_title), 25f, white, true),
+-            LayoutParams(-1, -2).apply { topMargin = dp(8) })
+-        body.addView(label(context.getString(R.string.setup_intro), 14f, muted),
+-            LayoutParams(-1, -2).apply { topMargin = dp(6) })
+-        progress = label("", 13f, lime, true)
+-        body.addView(progress, LayoutParams(-1, -2).apply { topMargin = dp(13); bottomMargin = dp(2) })
+-        google = step(body, "01", R.string.setup_google, R.string.setup_google_body, onGoogle)
+-        backup = step(body, "02", R.string.setup_backup, R.string.setup_backup_body, onBackup)
+-        location = step(body, "03", R.string.setup_location, R.string.setup_location_body, onLocation)
+-        resume = step(body, "04", R.string.setup_resume, R.string.setup_resume_body, onResume)
+-
+-        val footer = LinearLayout(context).apply {
+-            orientation = VERTICAL
+-            setPadding(dp(20), dp(8), dp(20), dp(14))
+-            setBackgroundColor(navy)
+-        }
+-        addView(footer, LayoutParams(narrowWidth(), -2))
+-        footer.addView(actionButton(context.getString(R.string.design_setup_title), true, onRecommended),
+-            LayoutParams(-1, dp(52)))
+-        footer.addView(actionButton(context.getString(R.string.setup_finish), false, onFinish),
+-            LayoutParams(-1, dp(48)).apply { topMargin = dp(8) })
+-        footer.addView(label(context.getString(R.string.setup_skip_note), 12f, muted).apply {
+-            gravity = Gravity.CENTER
+-        }, LayoutParams(-1, -2).apply { topMargin = dp(8) })
      }
 -
--    fun update(connected: Boolean, backingUp: Boolean, precise: Boolean, autoEnabled: Boolean, autoReady: Boolean) {
--        fun render(step: Step, done: Boolean, available: Boolean = true, stateText: Int = R.string.setup_pending) {
--            step.status.text = context.getString(if (done) R.string.setup_done else stateText)
--            step.status.setTextColor(if (done) Color.rgb(0, 94, 164) else navy)
--            step.action.isEnabled = available && !done
--            step.action.alpha = if (step.action.isEnabled) 1f else 0.62f
--            step.action.text = context.getString(if (done) R.string.setup_done else R.string.setup_action)
+-    private fun step(parent: LinearLayout, number: String, title: Int, description: Int, click: () -> Unit): Step {
+-        val row = LinearLayout(context).apply {
+-            orientation = HORIZONTAL
+-            gravity = Gravity.CENTER_VERTICAL
+-            setPadding(dp(12), dp(11), dp(12), dp(11))
+-            background = shape(cardFill, 18, border)
+-        }
+-        parent.addView(row, LayoutParams(-1, -2).apply { topMargin = dp(9) })
+-        row.addView(label(number, 12f, lime, true),
+-            LayoutParams(dp(29), -2).apply { marginEnd = dp(4) })
+-        val text = LinearLayout(context).apply { orientation = VERTICAL }
+-        row.addView(text, LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
+-        text.addView(label(context.getString(title), 15f, navy, true))
+-        text.addView(label(context.getString(description), 12f, Color.rgb(48, 69, 92)),
+-            LayoutParams(-1, -2).apply { topMargin = dp(4) })
+-        val status = label("", 12f, navy, true)
+-        text.addView(status, LayoutParams(-1, -2).apply { topMargin = dp(5) })
+-        val button = actionButton(context.getString(R.string.setup_action), click = click).apply {
+-            contentDescription = context.getString(title) + " · " + context.getString(R.string.setup_action)
 +    private fun goSettings(auto: Boolean) {
 +        prefs.edit().putString("guide76",if(auto) "autoSettings" else "locationSettings").commit()
 +        returning = true
@@ -426,15 +422,26 @@ diff -ruN checked75/app/src/main/java/com/earthunlock/app/FirstRunSetupPanel.kt 
 +            NOTIFY -> if (prefs.getString("guide76",null)=="resume") background() else begin()
 +            BACKGROUND -> if (prefs.getString("guide76",null)=="resume") finishAuto() else begin()
          }
+-        row.addView(button, LayoutParams(-2, -2))
+-        return Step(status, button)
+     }
+-
+-    fun update(connected: Boolean, backingUp: Boolean, precise: Boolean, autoEnabled: Boolean, autoReady: Boolean) {
+-        fun render(step: Step, done: Boolean, available: Boolean = true, stateText: Int = R.string.setup_pending) {
+-            step.status.text = context.getString(if (done) R.string.setup_done else stateText)
+-            step.status.setTextColor(if (done) Color.rgb(0, 94, 164) else navy)
+-            step.action.isEnabled = available && !done
+-            step.action.alpha = if (step.action.isEnabled) 1f else 0.62f
+-            step.action.text = context.getString(if (done) R.string.setup_done else R.string.setup_action)
+-        }
 -        render(google, connected)
 -        render(backup, connected && backingUp, connected, if (connected) R.string.setup_pending else R.string.setup_google_first)
 -        render(location, precise)
 -        render(resume, autoReady, true, if (autoEnabled) R.string.setup_permissions_needed else R.string.resume_recommended)
 -        val completed = listOf(connected, connected && backingUp, precise, autoReady).count { it }
 -        progress.text = context.getString(R.string.setup_progress, completed)
-+    }
 +    private fun finishAuto() {
-+        if (!FirstRunSetup.resumeReady(true,RecordingResume.fineLocation(a),RecordingResume.backgroundLocation(a),
++        if (!FirstRunSetup.resumeReady(RecordingResume.requested(a),RecordingResume.fineLocation(a),RecordingResume.backgroundLocation(a),
 +                RecordingResume.notificationsVisible(a),RecordingResume.locationEnabled(a)) ||
 +            !RecordingResume.setEnabled(a,true)) toast(R.string.guide_manual)
 +        end()
@@ -708,7 +715,16 @@ diff -ruN checked75/app/src/main/java/com/earthunlock/app/MainActivity.kt v76/ap
          zoomAnimator?.cancel()
 diff -ruN checked75/app/src/main/res/values/strings.xml v76/app/src/main/res/values/strings.xml
 --- checked75/app/src/main/res/values/strings.xml	2026-12-18 07:30:42.000000000 +0900
-+++ v76/app/src/main/res/values/strings.xml	2026-12-19 22:36:49.654620790 +0900
++++ v76/app/src/main/res/values/strings.xml	2026-12-19 22:39:02.910588640 +0900
+@@ -35,7 +35,7 @@
+     <string name="language_english">English</string>
+     <string name="nickname_accessibility">Set explorer nickname</string>
+     <string name="nickname_header">MY EARTH · %1$s</string>
+-    <string name="nickname_header_empty">MY EARTH · Set nickname</string>
++    <string name="nickname_header_empty">MY EARTH</string>
+     <string name="nickname_hint">2–12 characters · letters, numbers, underscore</string>
+     <string name="nickname_create_title">Create my nickname</string>
+     <string name="nickname_change_title">Change nickname</string>
 @@ -251,4 +251,25 @@
      <string name="design_setup_explain">This choice starts recording and enables automatic restart after reboot once required permissions are granted. Google sign-in and cloud backup remain optional and require their own confirmation.</string>
      <string name="design_setup_account_optional">Connect a Google account to protect your footsteps if you change devices. You can record locally without an account. Backup requires separate confirmation.</string>
@@ -738,7 +754,16 @@ diff -ruN checked75/app/src/main/res/values/strings.xml v76/app/src/main/res/val
 \ No newline at end of file
 diff -ruN checked75/app/src/main/res/values-ja/strings.xml v76/app/src/main/res/values-ja/strings.xml
 --- checked75/app/src/main/res/values-ja/strings.xml	2026-12-18 07:30:42.000000000 +0900
-+++ v76/app/src/main/res/values-ja/strings.xml	2026-12-19 22:36:49.654947636 +0900
++++ v76/app/src/main/res/values-ja/strings.xml	2026-12-19 22:39:02.909977481 +0900
+@@ -33,7 +33,7 @@
+     <string name="language_english">English</string>
+     <string name="nickname_accessibility">ニックネームを設定</string>
+     <string name="nickname_header">MY EARTH · %1$s</string>
+-    <string name="nickname_header_empty">MY EARTH · ニックネーム設定</string>
++    <string name="nickname_header_empty">MY EARTH</string>
+     <string name="nickname_hint">2〜12文字 · 文字、数字、アンダースコア</string>
+     <string name="nickname_create_title">ニックネームを作成</string>
+     <string name="nickname_change_title">ニックネームを変更</string>
 @@ -252,4 +252,25 @@
      <string name="design_setup_explain">必要な権限を許可すると記録を開始し、再起動後の自動再開を設定します。Google ログインとクラウドバックアップは任意で、別途確認が必要です。</string>
      <string name="design_setup_account_optional">機種変更時に足跡を保護するため Google アカウントを接続できます。アカウントなしでも端末に記録でき、バックアップには別途同意が必要です。</string>
@@ -768,7 +793,16 @@ diff -ruN checked75/app/src/main/res/values-ja/strings.xml v76/app/src/main/res/
 \ No newline at end of file
 diff -ruN checked75/app/src/main/res/values-ko/strings.xml v76/app/src/main/res/values-ko/strings.xml
 --- checked75/app/src/main/res/values-ko/strings.xml	2026-12-18 07:30:42.000000000 +0900
-+++ v76/app/src/main/res/values-ko/strings.xml	2026-12-19 22:36:49.653910596 +0900
++++ v76/app/src/main/res/values-ko/strings.xml	2026-12-19 22:39:02.910352022 +0900
+@@ -35,7 +35,7 @@
+     <string name="language_english">English</string>
+     <string name="nickname_accessibility">탐험가 닉네임 설정</string>
+     <string name="nickname_header">MY EARTH · %1$s</string>
+-    <string name="nickname_header_empty">MY EARTH · 닉네임 설정</string>
++    <string name="nickname_header_empty">MY EARTH</string>
+     <string name="nickname_hint">2~12자 · 문자, 숫자, 밑줄</string>
+     <string name="nickname_create_title">나의 닉네임 만들기</string>
+     <string name="nickname_change_title">닉네임 변경</string>
 @@ -251,4 +251,25 @@
      <string name="design_setup_explain">이 선택은 필요한 권한이 허용되면 기록을 시작하고 재부팅 후 자동 재개를 설정합니다. Google 계정 로그인과 클라우드 백업은 선택 사항이며 별도로 확인합니다.</string>
      <string name="design_setup_account_optional">기기를 변경해도 발자취를 보관할 수 있도록 Google 계정을 연결할 수 있습니다. 계정 없이도 기기에 기록할 수 있으며 백업은 별도 동의가 필요합니다.</string>

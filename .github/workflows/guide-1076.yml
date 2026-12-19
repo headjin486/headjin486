@@ -513,6 +513,39 @@ jobs:
           assert old in script
           script=script.replace(old,'ui_find content-desc "Today" tap\nui_find text "Calendar" tap\nui_find text "Monthly total" check')
           script=script.replace('old-1066','old-1075').replace('direct-upgrade-1066','direct-upgrade-1075').replace('dashboard-1067-wide-zoom','dashboard-1076-upgrade-wide-zoom')
+          script += "\n" + r'''
+          # Fresh install on the disposable emulator after completing the direct upgrade test.
+          adb shell pm clear "$PKG" | grep Success
+          launch_check clean76
+          ui_find text "Continue with Google" check
+          adb exec-out screencap -p > welcome-1076-upgrade.png
+          ui_find text "Continue without signing in" tap
+          ui_find text "Agree and start" check
+          adb exec-out screencap -p > consent-1076-upgrade.png
+          ui_find text "Open my map" tap
+          ui_find text "Start recording" check
+          launch_check skipped76
+          ui_find text "Start recording" check
+          if adb shell dumpsys activity services "$PKG" | grep -F 'isForeground=true'; then exit 1; fi
+          adb shell pm clear "$PKG" | grep Success
+          adb shell cmd location set-location-enabled true
+          adb shell pm grant "$PKG" android.permission.ACCESS_COARSE_LOCATION
+          adb shell pm grant "$PKG" android.permission.ACCESS_FINE_LOCATION
+          launch_check local76
+          ui_find text "Continue without signing in" tap
+          ui_find text "Agree and start" tap
+          ui_find text "Agree and set up" check
+          adb exec-out screencap -p > resume-1076-upgrade.png
+          ui_find text "Not now" tap
+          ui_find text "Stop recording" check
+          adb shell dumpsys activity services "$PKG" > /tmp/76-services
+          grep -F 'isForeground=true' /tmp/76-services
+          ui_find text "Stop recording" tap
+          ui_find text "Start recording" check
+          launch_check completed76
+          ui_find text "Start recording" check
+          echo 'PASS: fresh install, no login, no recording before consent, skip auto-resume and relaunch'
+          '''
           Path('upgrade-harness/upgrade.sh').write_text(script)
           PY
       - name: Apply guided onboarding and check translations
