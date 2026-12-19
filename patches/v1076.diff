@@ -1,0 +1,887 @@
+diff -ruN checked75/app/build.gradle.kts v76/app/build.gradle.kts
+--- checked75/app/build.gradle.kts	2026-12-18 07:30:42.000000000 +0900
++++ v76/app/build.gradle.kts	2026-12-19 22:36:49.659260119 +0900
+@@ -24,8 +24,8 @@
+         applicationId = "com.earthunlock.app"
+         minSdk = 26
+         targetSdk = 36
+-        versionCode = 128
+-        versionName = "0.10.75"
++        versionCode = 129
++        versionName = "0.10.76"
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+     testBuildType = "release"
+diff -ruN checked75/app/src/main/java/com/earthunlock/app/FirebaseBackupManager.kt v76/app/src/main/java/com/earthunlock/app/FirebaseBackupManager.kt
+--- checked75/app/src/main/java/com/earthunlock/app/FirebaseBackupManager.kt	2026-12-18 07:30:40.000000000 +0900
++++ v76/app/src/main/java/com/earthunlock/app/FirebaseBackupManager.kt	2026-12-19 22:35:57.846895621 +0900
+@@ -160,6 +160,31 @@
+         }
+     }
+ 
++    /** Keep the first server read and merge serialized with regular backup jobs.
++     * Map success alone is not confirmation of timeline restoration. */
++    fun initialMerge(context: Context, result: (Int) -> Unit) {
++        val app = AppLocale.wrap(context.applicationContext)
++        val uid = googleUid()
++        if (uid == null || !canSync(app,uid,true)) { result(R.string.backup_no_auth); return }
++        val main = android.os.Handler(android.os.Looper.getMainLooper())
++        worker.execute {
++            var status = R.string.backup_busy
++            if (busy.compareAndSet(false,true)) {
++                try {
++                    status = R.string.backup_sync_failed
++                    idleCheckpoint = null
++                    if (canSync(app,uid,true)) TrackStore(app).use { store ->
++                        val ok = mergeAndUpload(app,uid,store,true,{},onTimeline = { status = it })
++                        if (!ok && canSync(app,uid,true)) BackupJob.retry(app)
++                    }
++                } catch (_: Exception) {
++                    status = R.string.backup_sync_failed
++                } finally { busy.set(false) }
++            }
++            main.post { result(status) }
++        }
++    }
++
+     internal fun runScheduled(context: Context): Boolean {
+         val uid = googleUid() ?: return !isEnabled(context)
+         if (!canSync(context, uid, true)) return true
+@@ -215,7 +240,7 @@
+         return BackupServerState(last.id,time.seconds,time.nanoseconds)
+     }
+ 
+-    private fun mergeAndUpload(context: Context, uid: String, store: TrackStore, full: Boolean, onStatus: (String) -> Unit, onConfirmed: (Boolean) -> Unit = {}): Boolean {
++    private fun mergeAndUpload(context: Context, uid: String, store: TrackStore, full: Boolean, onStatus: (String) -> Unit, onConfirmed: (Boolean) -> Unit = {}, onTimeline: (Int) -> Unit = {}): Boolean {
+         var mapCompleted = false
+         try {
+             check(canSync(context,uid))
+@@ -258,6 +283,7 @@
+             if (full) {
+                 check(canSync(context,uid,true))
+                 val result = syncTimeline(context,uid,chunks,store,onStatus)
++                onTimeline(result)
+                 onConfirmed(result == R.string.backup_full_success)
+                 onStatus(context.getString(result))
+             } else {
+diff -ruN checked75/app/src/main/java/com/earthunlock/app/FirstRunSetupPanel.kt v76/app/src/main/java/com/earthunlock/app/FirstRunSetupPanel.kt
+--- checked75/app/src/main/java/com/earthunlock/app/FirstRunSetupPanel.kt	2026-12-18 07:30:42.000000000 +0900
++++ v76/app/src/main/java/com/earthunlock/app/FirstRunSetupPanel.kt	2026-12-19 22:35:37.116499487 +0900
+@@ -1,165 +1,220 @@
+ package com.earthunlock.app
+ 
+-import android.content.Context
+-import android.content.res.ColorStateList
+-import android.graphics.Color
+-import android.graphics.Typeface
+-import android.graphics.drawable.GradientDrawable
+-import android.graphics.drawable.RippleDrawable
+-import android.view.Gravity
+-import android.view.View
+-import android.widget.Button
+-import android.widget.FrameLayout
+-import android.widget.LinearLayout
+-import android.widget.ScrollView
+-import android.widget.TextView
++import android.Manifest
++import android.app.Activity
++import android.content.Intent
++import android.net.Uri
++import android.os.Build
++import android.provider.Settings
++import android.widget.Toast
++import androidx.core.app.ActivityCompat
++import com.google.android.gms.auth.api.signin.GoogleSignIn
++import com.google.android.gms.auth.api.signin.GoogleSignInOptions
++import com.google.android.gms.common.api.ApiException
++import com.google.firebase.auth.FirebaseAuth
++import com.google.firebase.auth.GoogleAuthProvider
+ 
+-/** Native, scrollable onboarding UI; it displays status, never grants consent or starts recording. */
++/** A single, non-recursive first-install flow. The menu remains independently configurable. */
+ internal class FirstRunSetupPanel(
+-    context: Context,
+-    onGoogle: () -> Unit,
+-    onBackup: () -> Unit,
+-    onLocation: () -> Unit,
+-    onResume: () -> Unit,
+-    onRecommended: () -> Unit,
+-    onFinish: () -> Unit
+-) : LinearLayout(context) {
+-    private val navy = Color.rgb(9, 25, 48)
+-    private val cardFill = Color.rgb(231, 241, 249)
+-    private val lime = Color.rgb(99, 181, 255)
+-    private val muted = Color.rgb(183, 203, 214)
+-    private val border = Color.rgb(194, 214, 232)
+-    private val white = Color.rgb(245, 249, 252)
+-    private val progress: TextView
+-    private val google: Step
+-    private val backup: Step
+-    private val location: Step
+-    private val resume: Step
+-
+-    private data class Step(val status: TextView, val action: Button)
+-    private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
+-    private fun shape(fill: Int, radius: Int, stroke: Int = fill) =
+-        GradientDrawable().apply {
+-            setColor(fill)
+-            cornerRadius = dp(radius).toFloat()
+-            setStroke(dp(1), stroke)
+-        }
+-
+-    private fun label(value: CharSequence, size: Float, color: Int, bold: Boolean = false) =
+-        TextView(context).apply {
+-            text = value
+-            textSize = size
+-            setTextColor(color)
+-            if (bold) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+-            includeFontPadding = false
+-        }
+-
+-    private fun actionButton(title: CharSequence, primary: Boolean = false, click: () -> Unit) =
+-        Button(context).apply {
+-            text = title
+-            isAllCaps = false
+-            textSize = if (primary) 16f else 13f
+-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+-            setTextColor(Color.WHITE)
+-            setPadding(dp(12), dp(5), dp(12), dp(5))
+-            minHeight = dp(48)
+-            minimumHeight = dp(48)
+-            minWidth = 0
+-            minimumWidth = 0
+-            backgroundTintList = null
+-            stateListAnimator = null
+-            val fill = if (primary) Color.rgb(0, 94, 164) else Color.rgb(42, 66, 79)
+-            background = RippleDrawable(ColorStateList.valueOf(Color.argb(40, 255, 255, 255)),
+-                shape(fill, if (primary) 26 else 15), null)
+-            setOnClickListener { click() }
+-        }
+-
+-    private fun narrowWidth(): Int {
+-        val available = resources.configuration.screenWidthDp
+-        return if (available > 640) dp(600) else LayoutParams.MATCH_PARENT
++    private val a: Activity,
++    private val start: () -> Unit,
++    private val restored: () -> Unit,
++    private val completed: () -> Unit
++) {
++    companion object {
++        const val GOOGLE = 9210
++        const val LOCATION = 110
++        const val NOTIFY = 111
++        const val BACKGROUND = 112
+     }
+-
+-    init {
+-        orientation = VERTICAL
+-        gravity = Gravity.CENTER_HORIZONTAL
+-        setBackgroundColor(navy)
+-        isClickable = true
+-        elevation = dp(12).toFloat()
+-        val scroll = ScrollView(context).apply {
+-            isFillViewport = true
+-            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+-        }
+-        addView(scroll, LayoutParams(narrowWidth(), 0, 1f))
+-
+-        val body = LinearLayout(context).apply {
+-            orientation = VERTICAL
+-            setPadding(dp(20), dp(18), dp(20), dp(12))
+-        }
+-        scroll.addView(body, FrameLayout.LayoutParams(-1, -2))
+-        body.addView(label("MY EARTH  ·  " + context.getString(R.string.setup_brand), 12f, lime, true))
+-        body.addView(label(context.getString(R.string.setup_title), 25f, white, true),
+-            LayoutParams(-1, -2).apply { topMargin = dp(8) })
+-        body.addView(label(context.getString(R.string.setup_intro), 14f, muted),
+-            LayoutParams(-1, -2).apply { topMargin = dp(6) })
+-        progress = label("", 13f, lime, true)
+-        body.addView(progress, LayoutParams(-1, -2).apply { topMargin = dp(13); bottomMargin = dp(2) })
+-        google = step(body, "01", R.string.setup_google, R.string.setup_google_body, onGoogle)
+-        backup = step(body, "02", R.string.setup_backup, R.string.setup_backup_body, onBackup)
+-        location = step(body, "03", R.string.setup_location, R.string.setup_location_body, onLocation)
+-        resume = step(body, "04", R.string.setup_resume, R.string.setup_resume_body, onResume)
+-
+-        val footer = LinearLayout(context).apply {
+-            orientation = VERTICAL
+-            setPadding(dp(20), dp(8), dp(20), dp(14))
+-            setBackgroundColor(navy)
++    private var dialog: BrandDialog? = null
++    private var closed = false
++    private val alive get() = !closed && !a.isFinishing && !a.isDestroyed
++    private var returning = false
++    private var token = 0
++    private val prefs = a.getSharedPreferences("my_earth_first_run", Activity.MODE_PRIVATE)
++    private fun mark(key: String) { prefs.edit().putString("guide76",key).apply() }
++
++    fun close() {
++        closed = true
++        dialog?.dismiss()
++        dialog = null
++    }
++    private fun end() {
++        if (!alive) return
++        if (!FirstRunSetup.complete(a)) { toast(R.string.setup_save_failed); return }
++        close()
++        completed()
++    }
++    private fun toast(id: Int) = Toast.makeText(a,id,Toast.LENGTH_LONG).show()
++    private fun ask(title: Int, body: String, yes: Int, no: Int, accept: () -> Unit, skip: () -> Unit) {
++        if (!alive) return
++        dialog?.dismiss()
++        dialog = BrandDialog.Builder(a).setTitle(title).setMessage(body)
++            .setPositiveButton(yes) { _, _ -> if (alive) accept() }
++            .setNegativeButton(no) { _, _ -> if (alive) skip() }
++            .setOnCancelListener { if (alive) skip() }.show()
++        dialog?.setCanceledOnTouchOutside(false)
++    }
++    private fun signedIn() = runCatching {
++        FirebaseAuth.getInstance().currentUser?.providerData?.any { it.providerId == "google.com" } == true
++    }.getOrDefault(false)
++    fun begin() {
++        when (prefs.getString("guide76",null)) {
++            "resume" -> if (RecordingResume.requested(a) && RecordingResume.fineLocation(a)) {
++                if (RecordingResume.enabled(a)) end() else auto()
++            } else location()
++            "location" -> location()
++            "autoSettings" -> auto()
++            "locationSettings" -> location()
++            "sync" -> if (signedIn() && FirebaseBackupManager.isTimelineEnabled(a)) sync() else welcome()
++            else -> when {
++                RecordingResume.requested(a) -> end()
++                FirebaseBackupManager.isEnabled(a) -> location()
++                signedIn() -> backup()
++                else -> welcome()
++            }
+         }
+-        addView(footer, LayoutParams(narrowWidth(), -2))
+-        footer.addView(actionButton(context.getString(R.string.design_setup_title), true, onRecommended),
+-            LayoutParams(-1, dp(52)))
+-        footer.addView(actionButton(context.getString(R.string.setup_finish), false, onFinish),
+-            LayoutParams(-1, dp(48)).apply { topMargin = dp(8) })
+-        footer.addView(label(context.getString(R.string.setup_skip_note), 12f, muted).apply {
+-            gravity = Gravity.CENTER
+-        }, LayoutParams(-1, -2).apply { topMargin = dp(8) })
+     }
+-
+-    private fun step(parent: LinearLayout, number: String, title: Int, description: Int, click: () -> Unit): Step {
+-        val row = LinearLayout(context).apply {
+-            orientation = HORIZONTAL
+-            gravity = Gravity.CENTER_VERTICAL
+-            setPadding(dp(12), dp(11), dp(12), dp(11))
+-            background = shape(cardFill, 18, border)
++    private fun welcome(error: Boolean = false) {
++        ask(R.string.guide_welcome, a.getString(if (error) R.string.guide_login_fail else R.string.guide_intro),
++            R.string.guide_google, R.string.guide_local, {
++                try {
++                    val id = a.resources.getIdentifier("default_web_client_id","string",a.packageName)
++                    val options = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
++                        .requestIdToken(a.getString(id)).requestEmail().build()
++                    a.startActivityForResult(GoogleSignIn.getClient(a,options).signInIntent,GOOGLE)
++                } catch (_: Exception) { welcome(true) }
++            }, ::location)
++    }
++    fun googleResult(result: Int, data: Intent?) {
++        if (!alive) return
++        dialog?.dismiss()
++        if (result != Activity.RESULT_OK || data == null) { welcome(true); return }
++        try {
++            val id = requireNotNull(GoogleSignIn.getSignedInAccountFromIntent(data)
++                .getResult(ApiException::class.java).idToken)
++            val auth = FirebaseAuth.getInstance()
++            // Never switch an existing backup account from this screen.
++            if (FirebaseBackupManager.isEnabled(a)) { location(); return }
++            val attempt = ++token
++            waiting(R.string.guide_login_wait) { welcome() }
++            auth.signInWithCredential(GoogleAuthProvider.getCredential(id,null))
++                .addOnCompleteListener { task ->
++                    if (alive && attempt == token) {
++                        if (task.isSuccessful && signedIn()) backup() else welcome(true)
++                    }
++                }
++        } catch (_: Exception) { welcome(true) }
++    }
++    private fun waiting(body: Int, skip: () -> Unit) {
++        dialog?.dismiss()
++        dialog = BrandDialog.Builder(a).setTitle(R.string.guide_wait).setMessage(body)
++            .setNegativeButton(R.string.design_setup_later) { _, _ -> token++; skip() }
++            .setOnCancelListener { token++; skip() }.show()
++        dialog?.setCanceledOnTouchOutside(false)
++    }
++    private fun backup() {
++        val uid = FirebaseAuth.getInstance().currentUser?.uid
++        ask(R.string.guide_backup,a.getString(R.string.guide_backup_text),R.string.guide_backup_yes,
++            R.string.design_setup_later, {
++                if (uid != null && uid == FirebaseAuth.getInstance().currentUser?.uid &&
++                    FirebaseBackupManager.enableTimeline(a)) sync()
++                else { toast(R.string.backup_no_auth); welcome(true) }
++            }, ::location)
++    }
++    private fun sync() {
++        mark("sync")
++        val attempt = ++token
++        waiting(R.string.guide_sync) { location() }
++        FirebaseBackupManager.initialMerge(a) { status ->
++            if (alive && token == attempt) {
++                dialog?.dismiss()
++                restored()
++                when (status) {
++                    R.string.backup_full_success, R.string.backup_no_footsteps -> location()
++                    R.string.backup_unconfirmed_restore -> ask(R.string.guide_check,
++                        a.getString(status),R.string.guide_continue,R.string.guide_retry,::location,::sync)
++                    else -> ask(R.string.guide_check,a.getString(status),R.string.guide_retry,
++                        R.string.guide_continue,::sync,::location)
++                }
++            }
+         }
+-        parent.addView(row, LayoutParams(-1, -2).apply { topMargin = dp(9) })
+-        row.addView(label(number, 12f, lime, true),
+-            LayoutParams(dp(29), -2).apply { marginEnd = dp(4) })
+-        val text = LinearLayout(context).apply { orientation = VERTICAL }
+-        row.addView(text, LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
+-        text.addView(label(context.getString(title), 15f, navy, true))
+-        text.addView(label(context.getString(description), 12f, Color.rgb(48, 69, 92)),
+-            LayoutParams(-1, -2).apply { topMargin = dp(4) })
+-        val status = label("", 12f, navy, true)
+-        text.addView(status, LayoutParams(-1, -2).apply { topMargin = dp(5) })
+-        val button = actionButton(context.getString(R.string.setup_action), click = click).apply {
+-            contentDescription = context.getString(title) + " · " + context.getString(R.string.setup_action)
++    }
++    private fun location() {
++        mark("location")
++        ask(R.string.guide_record,a.getString(R.string.guide_location),R.string.agree_start,
++            R.string.setup_finish, {
++                if (!a.getSharedPreferences("my_earth_privacy",Activity.MODE_PRIVATE).edit()
++                        .putBoolean("location_disclosure_accepted_v1",true).commit()) {
++                    toast(R.string.setup_save_failed); location()
++                } else if (RecordingResume.fineLocation(a)) record()
++                else ActivityCompat.requestPermissions(a,arrayOf(Manifest.permission.ACCESS_FINE_LOCATION,
++                    Manifest.permission.ACCESS_COARSE_LOCATION),LOCATION)
++            },::end)
++    }
++    private fun record() {
++        if (!a.getSharedPreferences("my_earth_privacy",Activity.MODE_PRIVATE)
++                .getBoolean("location_disclosure_accepted_v1",false)) { location(); return }
++        if (!RecordingResume.fineLocation(a) || !RecordingResume.locationEnabled(a)) {
++            ask(R.string.setup_location,a.getString(R.string.guide_denied),R.string.open_app_settings,
++                R.string.setup_finish, { goSettings(false) },::end)
++            return
++        }
++        if (!LocationTrackingService.isRunning && !RecordingResume.requested(a)) start()
++        if (!RecordingResume.requested(a)) { location(); return }
++        mark("resume")
++        auto()
++    }
++    private fun auto() {
++        ask(R.string.guide_auto,a.getString(R.string.guide_auto_text),
++            R.string.guide_auto_yes,R.string.design_setup_later, {
++                if (Build.VERSION.SDK_INT >= 33 && !RecordingResume.notificationsVisible(a))
++                    ActivityCompat.requestPermissions(a,arrayOf(Manifest.permission.POST_NOTIFICATIONS),NOTIFY)
++                else background()
++            },::end)
++    }
++    private fun background() {
++        if (!RecordingResume.notificationsVisible(a)) { toast(R.string.guide_manual); end(); return }
++        if (RecordingResume.backgroundLocation(a)) { finishAuto(); return }
++        if (Build.VERSION.SDK_INT == 29) {
++            ActivityCompat.requestPermissions(a,arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION),BACKGROUND)
++        } else {
++            val label = if (Build.VERSION.SDK_INT >= 30) a.packageManager.backgroundPermissionOptionLabel.toString()
++                else a.getString(R.string.resume_allow_always)
++            ask(R.string.resume_title,a.getString(R.string.resume_permission_instructions,label),
++                R.string.resume_settings,R.string.design_setup_later,{ goSettings(true) },::end)
+         }
+-        row.addView(button, LayoutParams(-2, -2))
+-        return Step(status, button)
+     }
+-
+-    fun update(connected: Boolean, backingUp: Boolean, precise: Boolean, autoEnabled: Boolean, autoReady: Boolean) {
+-        fun render(step: Step, done: Boolean, available: Boolean = true, stateText: Int = R.string.setup_pending) {
+-            step.status.text = context.getString(if (done) R.string.setup_done else stateText)
+-            step.status.setTextColor(if (done) Color.rgb(0, 94, 164) else navy)
+-            step.action.isEnabled = available && !done
+-            step.action.alpha = if (step.action.isEnabled) 1f else 0.62f
+-            step.action.text = context.getString(if (done) R.string.setup_done else R.string.setup_action)
++    private fun goSettings(auto: Boolean) {
++        prefs.edit().putString("guide76",if(auto) "autoSettings" else "locationSettings").commit()
++        returning = true
++        try {
++            val intent = if (!auto && !RecordingResume.locationEnabled(a)) Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
++                else Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.fromParts("package",a.packageName,null))
++            a.startActivity(intent)
++        } catch (_: Exception) { returning=false; end() }
++    }
++    fun onReturn() {
++        if (!returning || !alive) return
++        returning=false
++        if (prefs.getString("guide76",null)=="autoSettings") finishAuto()
++        else if (RecordingResume.fineLocation(a) && RecordingResume.locationEnabled(a)) record()
++        else location()
++    }
++    fun permission(code: Int) {
++        if (!alive) return
++        dialog?.dismiss()
++        when(code) {
++            LOCATION -> record()
++            NOTIFY -> if (prefs.getString("guide76",null)=="resume") background() else begin()
++            BACKGROUND -> if (prefs.getString("guide76",null)=="resume") finishAuto() else begin()
+         }
+-        render(google, connected)
+-        render(backup, connected && backingUp, connected, if (connected) R.string.setup_pending else R.string.setup_google_first)
+-        render(location, precise)
+-        render(resume, autoReady, true, if (autoEnabled) R.string.setup_permissions_needed else R.string.resume_recommended)
+-        val completed = listOf(connected, connected && backingUp, precise, autoReady).count { it }
+-        progress.text = context.getString(R.string.setup_progress, completed)
++    }
++    private fun finishAuto() {
++        if (!FirstRunSetup.resumeReady(true,RecordingResume.fineLocation(a),RecordingResume.backgroundLocation(a),
++                RecordingResume.notificationsVisible(a),RecordingResume.locationEnabled(a)) ||
++            !RecordingResume.setEnabled(a,true)) toast(R.string.guide_manual)
++        end()
+     }
+ }
+diff -ruN checked75/app/src/main/java/com/earthunlock/app/MainActivity.kt v76/app/src/main/java/com/earthunlock/app/MainActivity.kt
+--- checked75/app/src/main/java/com/earthunlock/app/MainActivity.kt	2026-12-18 07:30:42.000000000 +0900
++++ v76/app/src/main/java/com/earthunlock/app/MainActivity.kt	2026-12-19 22:35:57.846136323 +0900
+@@ -100,13 +100,11 @@
+     private val store by storeDelegate
+     private val requestCode = 100
+     private val resumeNotificationRequestCode = 101
+-    private val setupLocationRequestCode = 102
+     private var firstRunPending = false
+     private val recommendedLocationCode = 103
+     private val recommendedNotificationCode = 104
+     private var recommendedInProgress = false
+     private var recommendedReturningFromSettings = false
+-    private var setupHost: FrameLayout? = null
+     private var setupPanel: FirstRunSetupPanel? = null
+     private var receiverRegistered = false
+     private var centeredOnLiveFix = false
+@@ -200,7 +198,6 @@
+             isAppearanceLightNavigationBars = true
+         }
+         val root = FrameLayout(this).apply { background = strip }
+-        setupHost = root
+         val headerCard = LinearLayout(this).apply {
+             orientation = LinearLayout.HORIZONTAL
+             gravity = Gravity.CENTER_VERTICAL
+@@ -549,7 +546,7 @@
+         updateNicknameHeader()
+         val languageSaved = getSharedPreferences("app_settings", MODE_PRIVATE)
+             .contains("app_language")
+-        // Set the pending marker BEFORE first language selection recreates this Activity.
++        // First launch follows system locale. Language and nickname remain editable from the menu.
+         // Existing installs retain their settings and never see the new first-run screen.
+         val existing = languageSaved || savedNickname().isNotBlank() || lastSavedPoint != null ||
+             getSharedPreferences("my_earth_privacy", MODE_PRIVATE).getBoolean("location_disclosure_accepted_v1", false) ||
+@@ -557,13 +554,7 @@
+         firstRunPending = FirstRunSetup.isPending(this, existing)
+         val showExistingSetup: () -> Unit = {
+             if (!isFinishing && !isDestroyed) {
+-                if (!languageSaved) {
+-                    showLanguageDialog(firstLaunch = true)
+-                } else if (savedNickname().isBlank()) {
+-                    showNicknameDialog(required = true)
+-                } else {
+-                    maybeShowFirstRunSetup()
+-                }
++                maybeShowFirstRunSetup()
+             }
+         }
+         if (savedInstanceState == null) {
+@@ -580,64 +571,18 @@
+     private fun locationDisclosureAccepted(): Boolean =
+         getSharedPreferences("my_earth_privacy", MODE_PRIVATE).getBoolean("location_disclosure_accepted_v1", false)
+ 
+-    private fun refreshFirstRunSetup() {
+-        val panel = setupPanel ?: return
+-        val precise = locationDisclosureAccepted() && RecordingResume.fineLocation(this)
+-        val enabled = RecordingResume.enabled(this)
+-        panel.update(
+-            googleConnected(), FirebaseBackupManager.isEnabled(this), precise, enabled,
+-            FirstRunSetup.resumeReady(enabled, precise, RecordingResume.backgroundLocation(this),
+-                RecordingResume.notificationsVisible(this), RecordingResume.locationEnabled(this))
+-        )
+-    }
+-
+     private fun maybeShowFirstRunSetup() {
+-        if (!firstRunPending || setupPanel != null || savedNickname().isBlank() ||
+-            !getSharedPreferences("app_settings", MODE_PRIVATE).contains("app_language")) return
+-        val host = setupHost ?: return
++        if (!firstRunPending || setupPanel != null || isFinishing || isDestroyed) return
+         val panel = FirstRunSetupPanel(this,
+-            onGoogle = {
+-                // A single path authenticates new or returning Google users. Existing cloud
+-                // cells are merged only after the existing separate backup consent.
+-                if (!googleConnected()) startGoogleRecoveryFlow(restoreExisting = true)
+-            },
+-            onBackup = {
+-                if (googleConnected() && !FirebaseBackupManager.isEnabled(this)) confirmCloudBackupOptIn()
+-            },
+-            onLocation = { requestSetupLocation() },
+-            onResume = {
+-                if (!locationDisclosureAccepted() || !RecordingResume.fineLocation(this)) {
+-                    Toast.makeText(this, R.string.setup_location_first, Toast.LENGTH_SHORT).show()
+-                    requestSetupLocation()
+-                } else {
+-                    showRecordingResumeSettings(recommended = true)
+-                }
+-            },
+-            onRecommended = { beginRecommendedRecordingSetup() },
+-            onFinish = {
+-                if (FirstRunSetup.complete(this)) {
+-                    firstRunPending = false
+-                    setupPanel?.let { host.removeView(it) }
+-                    setupPanel = null
+-                    for (index in 0 until host.childCount) {
+-                        host.getChildAt(index).importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+-                    }
+-                } else {
+-                    Toast.makeText(this, R.string.setup_save_failed, Toast.LENGTH_LONG).show()
+-                }
+-            }
+-        )
+-        for (index in 0 until host.childCount) {
+-            host.getChildAt(index).importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+-        }
++            start = { startLocationTrackingService() },
++            restored = { refreshFog(); refreshTodayRoute(); refreshLatestSavedPosition() },
++            completed = {
++                firstRunPending = false
++                setupPanel = null
++                refreshTrackingStatus()
++            })
+         setupPanel = panel
+-        host.addView(panel, FrameLayout.LayoutParams(-1, -1))
+-        refreshFirstRunSetup()
+-    }
+-
+-    override fun onWindowFocusChanged(hasFocus: Boolean) {
+-        super.onWindowFocusChanged(hasFocus)
+-        if (hasFocus) refreshFirstRunSetup()
++        panel.begin()
+     }
+ 
+     private fun beginRecommendedRecordingSetup() {
+@@ -692,7 +637,6 @@
+     private fun abandonRecommendedSetup() {
+         recommendedInProgress = false
+         recommendedReturningFromSettings = false
+-        refreshFirstRunSetup()
+     }
+ 
+     private fun finishRecommendedSetup() {
+@@ -704,50 +648,6 @@
+         // The explicit consent button says recording starts now and resumes
+         // after reboot. Do not start from a passive permission grant.
+         if (!LocationTrackingService.isRunning) startLocationTrackingService()
+-        refreshFirstRunSetup()
+-        // Optional account and backup are the next step of the same guided
+-        // setup, not a condition for local recording.
+-        if (firstRunPending && setupPanel != null) {
+-            if (googleConnected()) {
+-                if (!FirebaseBackupManager.isEnabled(this)) confirmCloudBackupOptIn()
+-            } else {
+-                BrandDialog.Builder(this)
+-                    .setTitle(R.string.setup_google)
+-                    .setHeaderIcon(R.drawable.ic_brand_cloud)
+-                    .setMessage(R.string.design_setup_account_optional)
+-                    .setNegativeButton(R.string.design_setup_later, null)
+-                    .setPositiveButton(R.string.setup_google) { _, _ ->
+-                        startGoogleRecoveryFlow(restoreExisting = true)
+-                    }.show()
+-            }
+-        }
+-    }
+-
+-    private fun requestSetupLocation() {
+-        if (locationDisclosureAccepted()) {
+-            requestLocationPermissionForSetup()
+-            return
+-        }
+-        BrandDialog.Builder(this)
+-            .setTitle(R.string.location_disclosure_title)
+-            .setHeaderIcon(R.drawable.ic_brand_location)
+-            .setMessage(R.string.setup_location_disclosure)
+-            .setNegativeButton(android.R.string.cancel, null)
+-            .setPositiveButton(R.string.setup_location_agree) { _, _ ->
+-                getSharedPreferences("my_earth_privacy", MODE_PRIVATE).edit()
+-                    .putBoolean("location_disclosure_accepted_v1", true).apply()
+-                requestLocationPermissionForSetup()
+-            }.show()
+-    }
+-
+-    private fun requestLocationPermissionForSetup() {
+-        if (RecordingResume.fineLocation(this)) {
+-            refreshFirstRunSetup()
+-        } else {
+-            ActivityCompat.requestPermissions(this,
+-                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+-                setupLocationRequestCode)
+-        }
+     }
+ 
+     private fun savedNickname(): String =
+@@ -1066,20 +966,17 @@
+ 
+     private fun confirmCloudBackupOptIn(afterChange: (() -> Unit)? = null) {
+         if (isFinishing || isDestroyed) return
+-        refreshFirstRunSetup()
+         BrandDialog.Builder(this)
+             .setTitle(R.string.setup_backup_consent_title)
+             .setHeaderIcon(R.drawable.ic_brand_cloud)
+             .setMessage(R.string.backup_full_consent)
+             .setNegativeButton(R.string.setup_backup_decline) { _, _ ->
+                 FirebaseBackupManager.setEnabled(this, false)
+-                refreshFirstRunSetup()
+                 afterChange?.invoke()
+             }
+             .setNeutralButton(R.string.backup_map_only) { _, _ ->
+                 FirebaseBackupManager.disableTimeline(this)
+                 FirebaseBackupManager.setEnabled(this, true)
+-                refreshFirstRunSetup()
+                 afterChange?.invoke()
+                 FirebaseBackupManager.requestSyncIfEnabled(this, true) { message ->
+                     runOnUiThread { Toast.makeText(this, message, Toast.LENGTH_LONG).show() }
+@@ -1087,7 +984,6 @@
+             }
+             .setPositiveButton(R.string.backup_map_and_timeline) { _, _ ->
+                 if (FirebaseBackupManager.enableTimeline(this)) {
+-                    refreshFirstRunSetup()
+                     afterChange?.invoke()
+                     syncBackupNow()
+                 } else {
+@@ -1178,6 +1074,10 @@
+     @Deprecated("Google Sign-In activity result bridge")
+     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+         super.onActivityResult(requestCode, resultCode, data)
++        if (requestCode == FirstRunSetupPanel.GOOGLE) {
++            setupPanel?.googleResult(resultCode,data)
++            return
++        }
+         if (requestCode != 9204 && requestCode != 9205 && requestCode != 9206) return
+         if (resultCode != RESULT_OK || data == null) {
+             val detail = if (data != null) {
+@@ -1472,17 +1372,8 @@
+             openResumePermissionSettings()
+             return
+         }
+-        if (requestCode == setupLocationRequestCode) {
+-            // Onboarding only grants permission; it must never start recording automatically.
+-            refreshFirstRunSetup()
+-            if (!RecordingResume.fineLocation(this)) {
+-                BrandDialog.Builder(this)
+-                    .setTitle(R.string.setup_location)
+-                    .setMessage(R.string.setup_location_denied)
+-                    .setPositiveButton(R.string.open_app_settings) { _, _ -> openAppSettings() }
+-                    .setNegativeButton(android.R.string.cancel, null)
+-                    .show()
+-            }
++        if (requestCode in FirstRunSetupPanel.LOCATION..FirstRunSetupPanel.BACKGROUND) {
++            setupPanel?.permission(requestCode)
+             return
+         }
+         if (requestCode != this.requestCode) return
+@@ -1785,6 +1676,7 @@
+     }
+     override fun onResume() {
+         super.onResume()
++        setupPanel?.onReturn()
+         routeScreenVisible = true
+         if (recommendedReturningFromSettings) {
+             recommendedReturningFromSettings = false
+@@ -1811,7 +1703,6 @@
+         refreshLatestSavedPosition()
+         refreshFog()
+         refreshTrackingStatus()
+-        refreshFirstRunSetup()
+         FirebaseBackupManager.requestSyncIfEnabled(this)
+     }
+     override fun onPause() {
+@@ -1827,6 +1718,7 @@
+         super.onPause()
+     }
+     override fun onDestroy() {
++        setupPanel?.close()
+         resetMainZoom()
+         dashboardHandler.removeCallbacks(dashboardStatusPoll)
+         zoomAnimator?.cancel()
+diff -ruN checked75/app/src/main/res/values/strings.xml v76/app/src/main/res/values/strings.xml
+--- checked75/app/src/main/res/values/strings.xml	2026-12-18 07:30:42.000000000 +0900
++++ v76/app/src/main/res/values/strings.xml	2026-12-19 22:36:49.654620790 +0900
+@@ -251,4 +251,25 @@
+     <string name="design_setup_explain">This choice starts recording and enables automatic restart after reboot once required permissions are granted. Google sign-in and cloud backup remain optional and require their own confirmation.</string>
+     <string name="design_setup_account_optional">Connect a Google account to protect your footsteps if you change devices. You can record locally without an account. Backup requires separate confirmation.</string>
+     <string name="design_setup_later">Not now</string>
++    <string name="guide_welcome">Keep your journeys safe</string>
++    <string name="guide_intro">Sign in to keep your map and routes when you change phones. Choose automatic backup after signing in to restore your previous records.</string>
++    <string name="guide_google">Continue with Google</string>
++    <string name="guide_local">Continue without signing in</string>
++    <string name="guide_login_fail">Sign-in did not finish. Try again or record on this device only.</string>
++    <string name="guide_wait">One moment</string>
++    <string name="guide_login_wait">Connecting your Google account…</string>
++    <string name="guide_backup">Back up your map and routes?</string>
++    <string name="guide_backup_text">Keep your records when you switch phones or reinstall.\n\nYour revealed map and daily journeys (GPS coordinates, accuracy, time, distance and newly revealed area) are backed up automatically to Firebase under your linked account. Existing records merge with this device.\n\nTurning backup off later keeps existing cloud data.</string>
++    <string name="guide_backup_yes">Agree and back up</string>
++    <string name="guide_sync">Checking and merging your map and routes. Sync continues if you choose Later.</string>
++    <string name="guide_check">Check your backup</string>
++    <string name="guide_retry">Try again</string>
++    <string name="guide_continue">Continue</string>
++    <string name="guide_record">Record your route</string>
++    <string name="guide_location">Select Precise and Allow only while using the app.\n\nTo show your position and route, MY EARTH collects and stores GPS coordinates, accuracy and time on this device until you stop, even with the screen off or another app open. Routes are saved to Firebase only with separate backup consent. The map provider may receive map area requests.</string>
++    <string name="guide_denied">Turn on location and grant precise location access to record routes.</string>
++    <string name="guide_auto">Resume recording after a restart?</string>
++    <string name="guide_auto_text">Only active recordings resume after a restart or update.\n\nTo record routes, MY EARTH collects location (GPS coordinates, accuracy and time) and stores it on this device even when the app is closed or not in use. Cloud route backup requires separate consent.\n\nAllow notifications and select Allow all the time for location. Stop anytime in the app.</string>
++    <string name="guide_auto_yes">Agree and set up</string>
++    <string name="guide_manual">Auto-resume is off. You can set it up later in the menu.</string>
+ </resources>
+\ No newline at end of file
+diff -ruN checked75/app/src/main/res/values-ja/strings.xml v76/app/src/main/res/values-ja/strings.xml
+--- checked75/app/src/main/res/values-ja/strings.xml	2026-12-18 07:30:42.000000000 +0900
++++ v76/app/src/main/res/values-ja/strings.xml	2026-12-19 22:36:49.654947636 +0900
+@@ -252,4 +252,25 @@
+     <string name="design_setup_explain">必要な権限を許可すると記録を開始し、再起動後の自動再開を設定します。Google ログインとクラウドバックアップは任意で、別途確認が必要です。</string>
+     <string name="design_setup_account_optional">機種変更時に足跡を保護するため Google アカウントを接続できます。アカウントなしでも端末に記録でき、バックアップには別途同意が必要です。</string>
+     <string name="design_setup_later">後で</string>
++    <string name="guide_welcome">大切な足あとを残そう</string>
++    <string name="guide_intro">Google アカウントでログインすると、機種変更後も地図と足あとを引き継げます。ログイン後に自動バックアップを選ぶと、以前の記録も復元されます。</string>
++    <string name="guide_google">Google で始める</string>
++    <string name="guide_local">ログインせずに続ける</string>
++    <string name="guide_login_fail">ログインできませんでした。再試行するか、この端末のみで記録できます。</string>
++    <string name="guide_wait">しばらくお待ちください</string>
++    <string name="guide_login_wait">Google アカウントに接続しています。</string>
++    <string name="guide_backup">地図と足あとを保存しますか？</string>
++    <string name="guide_backup_text">機種変更や再インストール後も記録を引き継げます。\n\n公開済みの地図と日別のルート（GPS座標・精度・時刻）、移動距離、新規公開面積の記録を連携アカウントの Firebase に自動保存します。既存の記録はこの端末の記録と統合します。\n\nオフにしても保存済みのデータは残ります。</string>
++    <string name="guide_backup_yes">同意して自動バックアップ</string>
++    <string name="guide_sync">地図と足あとを確認して統合しています。後でを選んでも同期は続きます。</string>
++    <string name="guide_check">バックアップ状況の確認</string>
++    <string name="guide_retry">再試行</string>
++    <string name="guide_continue">続ける</string>
++    <string name="guide_record">移動した道を地図に残そう</string>
++    <string name="guide_location">次の画面で「正確な位置情報」と「アプリの使用中のみ許可」を選んでください。\n\nMY EARTH は現在地と経路を表示するため、画面消灯中や他のアプリの使用中も、記録終了までGPS座標・精度・時刻を収集して端末に保存します。経路は別途同意した場合のみ Firebase に保存します。地図の表示範囲が地図提供者に送信されることがあります。</string>
++    <string name="guide_denied">端末の位置情報をオンにし、正確な位置情報を許可してください。</string>
++    <string name="guide_auto">再起動後も記録を続けますか？</string>
++    <string name="guide_auto_text">再起動や更新の直前に記録中だった場合のみ再開します。\n\nMY EARTH は経路を記録するため、アプリを閉じている間や使用していない間も位置情報（GPS座標・精度・時刻）を収集し端末に保存します。クラウドへの経路の保存には別途同意が必要です。\n\n通知を許可し、位置情報で「常に許可」を選んでください。アプリでいつでも停止できます。</string>
++    <string name="guide_auto_yes">同意して設定</string>
++    <string name="guide_manual">自動再開はオフです。メニューから設定できます。</string>
+ </resources>
+\ No newline at end of file
+diff -ruN checked75/app/src/main/res/values-ko/strings.xml v76/app/src/main/res/values-ko/strings.xml
+--- checked75/app/src/main/res/values-ko/strings.xml	2026-12-18 07:30:42.000000000 +0900
++++ v76/app/src/main/res/values-ko/strings.xml	2026-12-19 22:36:49.653910596 +0900
+@@ -251,4 +251,25 @@
+     <string name="design_setup_explain">이 선택은 필요한 권한이 허용되면 기록을 시작하고 재부팅 후 자동 재개를 설정합니다. Google 계정 로그인과 클라우드 백업은 선택 사항이며 별도로 확인합니다.</string>
+     <string name="design_setup_account_optional">기기를 변경해도 발자취를 보관할 수 있도록 Google 계정을 연결할 수 있습니다. 계정 없이도 기기에 기록할 수 있으며 백업은 별도 동의가 필요합니다.</string>
+     <string name="design_setup_later">나중에</string>
++    <string name="guide_welcome">소중한 발자취를 이어가세요</string>
++    <string name="guide_intro">Google 계정으로 로그인하면 새 휴대폰에서도 지도와 발자취를 이어갈 수 있어요.\n\n로그인 후 자동 백업을 선택하면 기존 기록도 함께 불러와요.</string>
++    <string name="guide_google">Google로 시작하기</string>
++    <string name="guide_local">로그인 없이 계속</string>
++    <string name="guide_login_fail">Google 로그인이 완료되지 않았어요. 다시 시도하거나 이 기기에만 기록할 수 있어요.</string>
++    <string name="guide_wait">잠시만 기다려 주세요</string>
++    <string name="guide_login_wait">Google 계정을 연결하고 있어요.</string>
++    <string name="guide_backup">지도와 발자취를 백업할까요?</string>
++    <string name="guide_backup_text">휴대폰을 바꾸거나 앱을 다시 설치해도 기록을 이어갈 수 있어요.\n\n밝힌 지도와 날짜별 이동 경로(GPS 좌표·정확도·시각), 이동 거리와 신규 공개 면적 기록을 연결한 계정의 Firebase에 자동 저장해요. 기존 기록은 이 기기의 기록과 합쳐요.\n\n메뉴에서 끌 수 있어요. 이미 백업한 데이터는 유지돼요.</string>
++    <string name="guide_backup_yes">동의하고 자동 백업</string>
++    <string name="guide_sync">기존 지도와 발자취를 확인하고 합치는 중이에요. 나중에 하기를 눌러도 동기화는 계속돼요.</string>
++    <string name="guide_check">백업 상태 확인</string>
++    <string name="guide_retry">다시 시도</string>
++    <string name="guide_continue">계속하기</string>
++    <string name="guide_record">지나온 길을 지도에 남겨요</string>
++    <string name="guide_location">다음 화면에서 정확한 위치 → 앱 사용 중에만 허용을 선택하세요.\n\nMY EARTH는 내 위치와 경로를 지도에 표시하기 위해 기록을 끝낼 때까지 화면이 꺼지거나 다른 앱을 사용해도 GPS 좌표·정확도·시각을 수집해 기기에 저장해요. 발자취 백업에 동의한 경우에만 경로도 Firebase에 저장해요. 지도 제공자에게 지도 영역 요청이 전송될 수 있어요.</string>
++    <string name="guide_denied">경로를 기록하려면 휴대폰 위치를 켜고 앱 권한에서 정확한 위치를 허용해 주세요.</string>
++    <string name="guide_auto">휴대폰을 껐다 켜도 이어서 기록할까요?</string>
++    <string name="guide_auto_text">재부팅이나 앱 업데이트 전에 기록 중이었을 때만 자동으로 다시 시작해요.\n\nMY EARTH는 경로 기록을 위해 앱이 닫혀 있거나 사용 중이 아닐 때도 위치(GPS 좌표·정확도·시각)를 수집해 기기에 저장해요. 발자취 백업에 따로 동의한 경우에만 경로를 클라우드에 저장해요.\n\n알림 허용과 위치 ‘항상 허용’이 필요해요. 기록은 앱에서 언제든 종료할 수 있어요.</string>
++    <string name="guide_auto_yes">동의하고 자동 재개 설정</string>
++    <string name="guide_manual">자동 재개는 꺼져 있어요. 메뉴에서 다시 설정할 수 있어요.</string>
+ </resources>
+\ No newline at end of file
+diff -ruN checked75/scripts/verify-play-release-policy.py v76/scripts/verify-play-release-policy.py
+--- checked75/scripts/verify-play-release-policy.py	2026-12-18 07:30:42.000000000 +0900
++++ v76/scripts/verify-play-release-policy.py	2026-12-19 22:36:49.663413379 +0900
+@@ -57,8 +57,8 @@
+ 
+ 
+ assert 'collection("exploration_backups").document(user.uid).collection("chunks")' in manager
+-assert 'versionCode = 128' in gradle
+-assert 'versionName = "0.10.75"' in gradle
++assert 'versionCode = 129' in gradle
++assert 'versionName = "0.10.76"' in gradle
+ assert 'isMinifyEnabled = true' in gradle
+ assert 'isShrinkResources = true' in gradle
+ assert 'proguard-android-optimize.txt' in gradle
+@@ -88,29 +88,30 @@
+ assert "Android 포그라운드 서비스로 위치 기록이 계속되며" in strings
+ assert "앱이 닫혀 있거나 사용 중이 아닐 때에도" not in activity
+ 
+-# New onboarding must never start location tracking or enable backup without consent.
+-setup = activity[activity.index("private fun maybeShowFirstRunSetup()"):activity.index("private fun savedNickname()")]
+-recommended=setup[setup.index("private fun beginRecommendedRecordingSetup()"):setup.index("private fun requestSetupLocation()")]
+-passive=setup.replace(recommended, "")
+-assert "startLocationTrackingService()" not in passive
+-assert "RecordingResume.setEnabled" not in passive
+-assert 'onRecommended = { beginRecommendedRecordingSetup() }' in passive
+-consent=recommended[:recommended.index("private fun advanceRecommendedRecordingSetup()")]
+-assert '.setPositiveButton(R.string.design_setup_accept)' in consent
+-assert consent.index('.setPositiveButton(R.string.design_setup_accept)') < consent.index('RecordingResume.setEnabled(this, true)') < consent.index('recommendedInProgress = true')
+-assert 'location_disclosure_accepted_v1' in consent and 'R.string.resume_disclosure' in consent and 'R.string.location_disclosure_body' in consent
++guide=Path('app/src/main/java/com/earthunlock/app/FirstRunSetupPanel.kt').read_text()
++def block(start,stop):
++    return guide[guide.index(start):guide.index(stop,guide.index(start))]
++assert 'FirstRunSetup.isPending(this, existing)' in activity and 'FirstRunSetup.complete(a)' in guide
++assert 'startLocationTrackingService()' not in activity[activity.index('val showExistingSetup'):activity.index('private fun googleConnected')]
++assert 'FirebaseBackupManager.enableTimeline' not in block('fun googleResult','private fun waiting')
++assert guide.count('FirebaseBackupManager.enableTimeline')==1
++assert 'R.string.guide_backup_yes' in block('private fun backup()', 'private fun sync()')
++assert 'FirebaseBackupManager.initialMerge' in guide and 'R.string.backup_unconfirmed_restore' in guide
++assert guide.count('start()')==1
++assert 'R.string.agree_start' in block('private fun location()', 'private fun record()')
++assert 'location_disclosure_accepted_v1' in block('private fun record()', 'private fun auto()')
++assert '!RecordingResume.fineLocation(a)' in block('private fun record()', 'private fun auto()')
++assert 'R.string.guide_auto_yes' in block('private fun auto()', 'private fun background()')
++assert guide.count('RecordingResume.setEnabled(a,true)')==1
++assert 'FirstRunSetup.resumeReady' in guide[guide.index('private fun finishAuto()'):]
++assert 'R.string.backup_map_only' not in guide
++recommended=activity[activity.index('private fun beginRecommendedRecordingSetup()'):activity.index('private fun savedNickname()')]
++assert recommended.index('.setPositiveButton(R.string.design_setup_accept)') < recommended.index('RecordingResume.setEnabled(this, true)') < recommended.index('recommendedInProgress = true')
++assert 'location_disclosure_accepted_v1' in recommended and 'R.string.resume_disclosure' in recommended and 'R.string.location_disclosure_body' in recommended
+ finish=recommended[recommended.index("private fun finishRecommendedSetup()"):]
+ assert recommended.count("startLocationTrackingService()")==1
+ for condition in ("!recommendedInProgress","!locationDisclosureAccepted()","!RecordingResume.enabled(this)","!RecordingResume.fineLocation(this)","!RecordingResume.backgroundLocation(this)","!RecordingResume.notificationsVisible(this)","!RecordingResume.locationEnabled(this)"):
+     assert condition in finish[:finish.index("startLocationTrackingService()")], condition
+ assert 'abandonRecommendedSetup()' in finish and 'return' in finish[:finish.index("startLocationTrackingService()")]
+-assert 'confirmCloudBackupOptIn()' in finish
+ assert 'FirebaseBackupManager.setEnabled' not in recommended
+-assert "FirebaseBackupManager.setEnabled" not in setup
+-assert "RecordingResume.setEnabled" not in passive
+-assert "FirstRunSetup.complete(this)" in setup
+-assert "showRecordingResumeSettings(recommended = true)" in setup
+-assert "confirmCloudBackupOptIn()" in setup
+-assert "location_disclosure_accepted_v1" in setup
+-assert "setupLocationRequestCode" in setup
+-print("MY EARTH release policy checks passed: localized menus, explicit consent, deletion order, version, and manifest.")
++print("PASS: v76 first run and existing account controls")
+diff -ruN checked75/scripts/verify-v1056.py v76/scripts/verify-v1056.py
+--- checked75/scripts/verify-v1056.py	2026-12-18 07:30:40.000000000 +0900
++++ v76/scripts/verify-v1056.py	2026-12-19 22:36:49.661138858 +0900
+@@ -22,7 +22,7 @@
+ assert 'const val JAPANESE = "ja"' in locale and 'JAPANESE -> Locale.forLanguageTag(JAPANESE)' in locale
+ assert "AppLocale.JAPANESE" in main and "R.string.language_japanese" in main
+ assert "AppLocale.wrap(newBase)" in (src/"PrivacyPolicyActivity.kt").read_text()
+-assert "R.string.resume_recommended" in (src/"FirstRunSetupPanel.kt").read_text()
++assert "R.string.guide_auto_yes" in (src/"FirstRunSetupPanel.kt").read_text()
+ assert "R.string.resume_recommended" in main
+ assert 'getBoolean(ENABLED, false)' in (src/"RecordingResume.kt").read_text()
+ print(f"PASS: complete localization key and format parity ({len(en)} strings × 3 languages), explicit auto-resume opt-in, menu paths.")
+diff -ruN checked75/scripts/verify-v1061-continuity.py v76/scripts/verify-v1061-continuity.py
+--- checked75/scripts/verify-v1061-continuity.py	2026-12-18 07:30:42.000000000 +0900
++++ v76/scripts/verify-v1061-continuity.py	2026-12-19 22:36:49.659408599 +0900
+@@ -6,7 +6,7 @@
+ f=(src/"PreciseMovementFilter.kt").read_text()
+ db=(src/"TrackStore.kt").read_text()
+ gradle=Path("app/build.gradle.kts").read_text()
+-assert "versionCode = 128" in gradle and 'versionName = "0.10.75"' in gradle
++assert "versionCode = 129" in gradle and 'versionName = "0.10.76"' in gradle
+ assert '540_000L' not in p and '480_000L' in p
+ assert 'fast -> 3_000L; precise -> 5_000L; else -> 15_000L' in s
+ assert 'power.canHold(now())' in s and 'power.beginHold()' in s and 'power.moving(now())' in s
