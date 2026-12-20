@@ -1,0 +1,264 @@
+diff -ruN v76/app/build.gradle.kts v77/app/build.gradle.kts
+--- v76/app/build.gradle.kts	2026-12-19 22:36:49.659260119 +0900
++++ v77/app/build.gradle.kts	2026-12-21 08:46:58.921702322 +0900
+@@ -24,8 +24,8 @@
+         applicationId = "com.earthunlock.app"
+         minSdk = 26
+         targetSdk = 36
+-        versionCode = 129
+-        versionName = "0.10.76"
++        versionCode = 130
++        versionName = "0.10.77"
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+     testBuildType = "release"
+diff -ruN v76/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt v77/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt
+--- v76/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt	2026-12-18 07:30:42.000000000 +0900
++++ v77/app/src/main/java/com/earthunlock/app/LocationTrackingService.kt	2026-12-21 08:46:58.952826791 +0900
+@@ -53,6 +53,8 @@
+     private var serviceStartElapsedNanos = 0L
+     // Prevent late fused-location callbacks from enqueueing writes after DB close is queued.
+     private val stopping = AtomicBoolean(false)
++    private val quiet = QuietProbe()
++    private var probeOrigin: android.location.Location? = null
+     private val power = RecordingPowerState()
+     private val movementFilter = PreciseMovementFilter()
+     private val standbyWalkingWake = StandbyWalkingWake()
+@@ -157,7 +159,12 @@
+                 if (loc.hasBearing()) loc.bearing else null
+             )
+             val result = movementFilter.accept(sample)
++            if (quiet.active()) {
++                val origin = probeOrigin ?: android.location.Location(loc).also { probeOrigin = it }
++                quiet.observe(loc.elapsedRealtimeNanos / 1_000_000L, loc.accuracy, sample.speed, origin.distanceTo(loc))
++            }
+             if (result.moving) {
++                quiet.reset()
+                 if (power.moving(now())) {
+                     android.util.Log.i("MyEarthTracking","mode=precise")
+                     if (processingPreciseBatch) deferredFastRequest = true else requestLocationMode()
+@@ -165,7 +172,7 @@
+                 if (processingPreciseBatch) deferredPowerSchedule = true else schedulePowerCheck()
+             }
+             if (result.points.isNotEmpty()) persist(result)
+-        }
++        } else if (quiet.active()) quiet.reset()
+         // Even poor or missing precise fixes cannot keep GPS running indefinitely.
+         if (!processingPreciseBatch) checkPowerDeadline()
+     }
+@@ -277,6 +284,13 @@
+             if (power.standby) beginPrecision(probe = true)
+             else if (power.canHold(now())) beginHold()
+             else enterStandby()
++        } else if (!power.standby && quiet.canFinish(now()) &&
++            getSystemService(android.os.PowerManager::class.java)?.isInteractive == false) {
++            // Require the replacement wake path before releasing precision.
++            if (significantMotion?.let { sensors?.requestTriggerSensor(motionListener,it) } == true) {
++                android.util.Log.i("MyEarthTracking","quiet probe finished early")
++                enterStandby(preArmed = true)
++            } else quiet.reset()
+         } else if (!power.standby && now() >= precisionRenewAt) {
+             requestLocationMode()
+             schedulePowerCheck()
+@@ -295,6 +309,8 @@
+     private fun beginPrecision(probe: Boolean) {
+         if (stopping.get() || !isRunning) return
+         significantMotion?.let { sensors?.cancelTriggerSensor(motionListener,it) }
++        quiet.start(now(),probe)
++        probeOrigin = null
+         power.start(now(),probe)
+         standbyWalkingWake.reset()
+         updateMode(false)
+@@ -309,12 +325,16 @@
+         schedulePowerCheck()
+     }
+ 
+-    private fun enterStandby() {
++    private fun enterStandby(preArmed: Boolean = false) {
+         if (stopping.get() || !isRunning) return
+         movementFilter.pause()
+         standbyWalkingWake.reset()
+-        val armed = significantMotion?.let { sensors?.requestTriggerSensor(motionListener,it) } == true
+-        power.rest(now(),armed)
++        val armed = preArmed || significantMotion?.let { sensors?.requestTriggerSensor(motionListener,it) } == true
++        val time = now()
++        quiet.rest(time,armed)
++        // Keep the original scheduled start of the next fallback probe.
++        val nextBase = if (preArmed) maxOf(time,power.deadline) else time
++        power.rest(nextBase,armed)
+         lowPowerBaseline = lastPreciseFix?.takeIf {
+             SystemClock.elapsedRealtimeNanos()-it.elapsedRealtimeNanos in 0L..30_000_000_000L
+         }
+diff -ruN v76/app/src/main/java/com/earthunlock/app/TimelineMath.kt v77/app/src/main/java/com/earthunlock/app/TimelineMath.kt
+--- v76/app/src/main/java/com/earthunlock/app/TimelineMath.kt	2026-12-18 07:30:40.000000000 +0900
++++ v77/app/src/main/java/com/earthunlock/app/TimelineMath.kt	2026-12-21 08:46:58.952979898 +0900
+@@ -72,7 +72,12 @@
+     }
+ 
+     private fun combine(a: TimelineDay?, b: TimelineDay): TimelineDay =
+-        if (a == null) b else TimelineDay(a.distanceMeters + b.distanceMeters, a.fixCount + b.fixCount, null)
++        if (a == null) b else TimelineDay(a.distanceMeters + b.distanceMeters, a.fixCount + b.fixCount,
++            when {
++                a.newAreaM2 == 0.0 -> b.newAreaM2
++                b.newAreaM2 == 0.0 -> a.newAreaM2
++                else -> null
++            })
+ 
+     /** Multiple independent recording sources may have overlapping reveal area; do not invent a sum. */
+     fun mergeMonth(local: Map<LocalDate, TimelineDay>, archived: Sequence<TimelineBackupRecord>, zone: ZoneId): Map<LocalDate, TimelineDay> {
+diff -ruN v76/app/src/main/java/com/earthunlock/app/TrackingPowerPolicy.kt v77/app/src/main/java/com/earthunlock/app/TrackingPowerPolicy.kt
+--- v76/app/src/main/java/com/earthunlock/app/TrackingPowerPolicy.kt	2026-12-18 07:30:42.000000000 +0900
++++ v77/app/src/main/java/com/earthunlock/app/TrackingPowerPolicy.kt	2026-12-21 08:46:58.922725956 +0900
+@@ -77,3 +77,51 @@
+         return true
+     }
+ }
++
++/** Only trim the tail of a periodic probe. Never shorten a startup, sensor
++ * wake, walking hint or post-trip hold. All timestamps use elapsed realtime. */
++internal class QuietProbe {
++    private var idleSince: Long? = null
++    private var started: Long? = null
++    private var first: Long? = null
++    private var latest = 0L
++    private var samples = 0
++
++    fun reset() {
++        idleSince = null
++        started = null
++    }
++
++    fun rest(now: Long, armed: Boolean) {
++        started = null
++        if (!armed) reset() else if (idleSince == null) idleSince = now
++    }
++
++    fun start(now: Long, periodic: Boolean) {
++        if (!periodic) reset()
++        started = now.takeIf { periodic && now - (idleSince ?: now) >= 1_200_000L }
++        first = null
++        samples = 0
++    }
++
++    fun active() = started != null
++
++    fun observe(time: Long, accuracy: Float, speed: Float?, offset: Float) {
++        val start = started ?: return
++        if (time < start || accuracy !in 0f..25f || speed == null ||
++            speed !in 0f..0.10f || offset !in 0f..4f) {
++            started = null
++            return
++        }
++        if (first == null) first = time
++        latest = time
++        samples++
++    }
++
++    fun canFinish(now: Long): Boolean {
++        val start = started ?: return false
++        val initial = first ?: return false
++        return samples >= 3 && now-start in 10_000L until 25_000L &&
++            latest-initial >= 8_000L && now-latest in 0L..3_000L
++    }
++}
+diff -ruN v76/app/src/test/java/com/earthunlock/app/QuietProbeTest.kt v77/app/src/test/java/com/earthunlock/app/QuietProbeTest.kt
+--- v76/app/src/test/java/com/earthunlock/app/QuietProbeTest.kt	1970-01-01 09:00:00.000000000 +0900
++++ v77/app/src/test/java/com/earthunlock/app/QuietProbeTest.kt	2026-12-21 08:46:58.964638577 +0900
+@@ -0,0 +1,43 @@
++package com.earthunlock.app
++
++import org.junit.Assert.*
++import org.junit.Test
++
++class QuietProbeTest {
++    private val t = 1_200_000L
++    private fun probe(): QuietProbe = QuietProbe().apply {
++        rest(0L,true)
++        start(t,true)
++        for (i in 0..4) observe(t+i*3000L,10f,0f,1f)
++    }
++    @Test fun onlyFreshQuietSamples() {
++        val p = probe()
++        assertTrue(p.canFinish(t+12000))
++        assertFalse(p.canFinish(t+16000))
++        assertFalse(p.canFinish(t+25000))
++        p.reset()
++        assertFalse(p.canFinish(t+12000))
++    }
++    @Test fun guardDepartureAndWeakFix() {
++        for ((accuracy,speed,offset) in listOf(Triple(30f,0f,0f),Triple(10f,null,0f),
++            Triple(10f,0.2f,1f),Triple(10f,0f,5f))) {
++            val p = probe()
++            p.observe(t+13000,accuracy,speed,offset)
++            assertFalse(p.canFinish(t+13000))
++        }
++    }
++    @Test fun normalWakeAndShortStopsNeverTrim() {
++        val p = QuietProbe()
++        p.rest(0,true)
++        p.start(t-1,true)
++        assertFalse(p.active())
++        p.start(t,true)
++        assertTrue(p.active())
++        assertFalse(p.canFinish(t+12000))
++        p.start(t+1,false)
++        assertFalse(p.active())
++        p.rest(t+2,false)
++        p.start(t*3,true)
++        assertFalse(p.active())
++    }
++}
+diff -ruN v76/app/src/test/java/com/earthunlock/app/TimelineBackupTest.kt v77/app/src/test/java/com/earthunlock/app/TimelineBackupTest.kt
+--- v76/app/src/test/java/com/earthunlock/app/TimelineBackupTest.kt	2026-12-18 07:30:40.000000000 +0900
++++ v77/app/src/test/java/com/earthunlock/app/TimelineBackupTest.kt	2026-12-21 08:46:58.953489295 +0900
+@@ -40,10 +40,23 @@
+         val data = TimelineMath.mergeDetail(TimelineDetail(null,emptyList()),sequenceOf(records[1],remote))
+         assertEquals(2,data.segments.size)
+         assertEquals(records[1].meters * 2,data.summary!!.distanceMeters,0.001)
+-        assertNull(data.summary.newAreaM2)
++        assertEquals(0.0,data.summary.newAreaM2!!,0.0)
+         assertEquals(0.0,TimelineMath.mergeDetail(TimelineDetail(null,emptyList()),sequenceOf(remote)).summary!!.newAreaM2!!,0.0)
+     }
+ 
++    @Test fun restoredAreaSurvivesZeroLocalContribution() {
++        val local = TimelineDay(12.0,2,0.0)
++        val detail = TimelineDetail(local,emptyList())
++        val remote = records[2]
++        val result = TimelineMath.mergeDetail(detail,sequenceOf(remote)).summary!!
++        assertEquals(20.0,result.newAreaM2!!,0.0)
++        assertEquals(result,TimelineMath.mergeMonth(mapOf(day to local),sequenceOf(remote),zone)[day])
++        for (area in listOf(null,3.0)) {
++            val mixed = detail.copy(summary=local.copy(newAreaM2=area))
++            assertNull(TimelineMath.mergeDetail(mixed,sequenceOf(remote)).summary!!.newAreaM2)
++        }
++    }
++
+     @Test fun invalidPayloadRejected() {
+         fun rejects(block: () -> Unit) { try { block(); fail("Invalid payload accepted") } catch (_: IllegalArgumentException) {} }
+         rejects { TimelineBackupCodec.encode(listOf(records[0],records[0])) }
+diff -ruN v76/scripts/verify-play-release-policy.py v77/scripts/verify-play-release-policy.py
+--- v76/scripts/verify-play-release-policy.py	2026-12-19 22:36:49.663413379 +0900
++++ v77/scripts/verify-play-release-policy.py	2026-12-21 08:46:58.922111735 +0900
+@@ -57,8 +57,8 @@
+ 
+ 
+ assert 'collection("exploration_backups").document(user.uid).collection("chunks")' in manager
+-assert 'versionCode = 129' in gradle
+-assert 'versionName = "0.10.76"' in gradle
++assert 'versionCode = 130' in gradle
++assert 'versionName = "0.10.77"' in gradle
+ assert 'isMinifyEnabled = true' in gradle
+ assert 'isShrinkResources = true' in gradle
+ assert 'proguard-android-optimize.txt' in gradle
+diff -ruN v76/scripts/verify-v1061-continuity.py v77/scripts/verify-v1061-continuity.py
+--- v76/scripts/verify-v1061-continuity.py	2026-12-19 22:36:49.659408599 +0900
++++ v77/scripts/verify-v1061-continuity.py	2026-12-21 08:46:58.922048438 +0900
+@@ -6,7 +6,7 @@
+ f=(src/"PreciseMovementFilter.kt").read_text()
+ db=(src/"TrackStore.kt").read_text()
+ gradle=Path("app/build.gradle.kts").read_text()
+-assert "versionCode = 129" in gradle and 'versionName = "0.10.76"' in gradle
++assert "versionCode = 130" in gradle and 'versionName = "0.10.77"' in gradle
+ assert '540_000L' not in p and '480_000L' in p
+ assert 'fast -> 3_000L; precise -> 5_000L; else -> 15_000L' in s
+ assert 'power.canHold(now())' in s and 'power.beginHold()' in s and 'power.moving(now())' in s
