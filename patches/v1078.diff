@@ -1,0 +1,645 @@
+diff -ruN -x .gradle -x .kotlin -x build -x countries.bin -x SOURCE-BUILD-NOTES.txt signed77/app/build.gradle.kts v78/app/build.gradle.kts
+--- signed77/app/build.gradle.kts	2026-12-20 23:49:24.000000000 +0900
++++ v78/app/build.gradle.kts	2026-12-28 20:25:58.241978107 +0900
+@@ -24,8 +24,8 @@
+         applicationId = "com.earthunlock.app"
+         minSdk = 26
+         targetSdk = 36
+-        versionCode = 130
+-        versionName = "0.10.77"
++        versionCode = 131
++        versionName = "0.10.78"
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+     testBuildType = "release"
+diff -ruN -x .gradle -x .kotlin -x build -x countries.bin -x SOURCE-BUILD-NOTES.txt signed77/app/src/main/java/com/earthunlock/app/CountryIndex.kt v78/app/src/main/java/com/earthunlock/app/CountryIndex.kt
+--- signed77/app/src/main/java/com/earthunlock/app/CountryIndex.kt	1970-01-01 09:00:00.000000000 +0900
++++ v78/app/src/main/java/com/earthunlock/app/CountryIndex.kt	2026-12-28 20:28:24.593973080 +0900
+@@ -0,0 +1,121 @@
++package com.earthunlock.app
++
++import java.io.DataInputStream
++import java.io.InputStream
++import java.util.Locale
++import kotlin.math.*
++
++/** Single worker only. Index edges by latitude, then reuse intersections for nearby grid cells. */
++internal class CountryIndex(source: InputStream) {
++    private class Band {
++        var data = IntArray(80)
++        var size = 0
++        fun append(id: Int,x: Int,y: Int,u: Int,v: Int) {
++            if (size == data.size) data = data.copyOf(size*2)
++            data[size++] = id
++            data[size++] = x
++            data[size++] = y
++            data[size++] = u
++            data[size++] = v
++        }
++    }
++    private val bands = Array(1800) { Band() }
++    private fun band(y: Double) = ((y + 90000000.0)/100000).toInt().coerceIn(0,1799)
++    val sizes = linkedMapOf<String,Double>()
++    private val codes: List<String>
++    init {
++        DataInputStream(source.buffered()).use { input ->
++            repeat(input.readInt()) { id ->
++                val code = "" + input.readUnsignedByte().toChar() + input.readUnsignedByte().toChar()
++                sizes[code] = input.readDouble()
++                repeat(input.readInt()) {
++                    val count = input.readInt()
++                    var x = input.readInt()
++                    var y = input.readInt()
++                    repeat(count-1) {
++                        val u = input.readInt()
++                        val v = input.readInt()
++                        if (v != y) {
++                            for (j in band(min(y,v).toDouble())..band(max(y,v).toDouble()))
++                                bands[j].append(id,x,y,u,v)
++                        }
++                        x = u
++                        y = v
++                    }
++                }
++            }
++        }
++        codes = sizes.keys.toList()
++    }
++    private val rows = object: LinkedHashMap<Int,LongArray>(256,0.75f,true) {
++        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int,LongArray>?) = size > 256
++    }
++    // Pack longitude and country ID into sorted crossings. Crossing a hole toggles that country off.
++    private fun crossings(y: Double): LongArray {
++        val band = bands[band(y)]
++        val a = band.data
++        var points = LongArray(128)
++        var n = 0
++        for (i in 0 until band.size step 5) {
++            if ((a[i+2] > y) == (a[i+4] > y)) continue
++            val x = a[i+1] + (y-a[i+2])*(a[i+3]-a[i+1])/(a[i+4]-a[i+2])
++            if (n == points.size) points = points.copyOf(n*2)
++            points[n++] = (x.roundToLong() shl 16) or a[i].toLong()
++        }
++        points.sort(0,n)
++        return points.copyOf(n)
++    }
++    private val inside = BooleanArray(256)
++    private fun find(row: LongArray, longitude: Double): String? {
++        val x = ((longitude+540.0)%360.0-180.0)*1e6
++        inside.fill(false)
++        var hit = -1
++        for (point in row) {
++            if ((point shr 16).toDouble() > x) break
++            val id = point.toInt() and 65535
++            inside[id] = !inside[id]
++            if (inside[id]) hit = id else if (hit == id) hit = -1
++        }
++        return codes.getOrNull(if (hit >= 0) hit else inside.indexOf(true))
++    }
++    fun locate(lat: Double, lon: Double): String? =
++        if (lat in -90.0..90.0 && lon.isFinite()) find(crossings(lat*1e6),lon) else null
++    private val step = Math.toDegrees(TrackStore.CELL_METERS / TrackMath.EARTH_RADIUS_METERS)
++    fun grid(x: Int,y: Int): String? = find(rows.getOrPut(y) { crossings(step*y*1e6) },step*x)
++}
++
++internal class CountryTotals(private val index: CountryIndex) {
++    private val areas = mutableMapOf<String,Double>()
++    var lastRow = 0L
++        private set
++    fun add(row: Long,x: Int,y: Int) {
++        if (row <= lastRow) return
++        val code = index.grid(x,y)
++        if (code != null) areas[code] = (areas[code] ?: 0.0) +
++            TrackMath.exploredCellAreaSquareMeters(y,TrackStore.CELL_METERS)
++        lastRow = row
++    }
++    fun percentages() = areas.mapValues { (code,area) -> area*100/index.sizes.getValue(code) }
++    companion object {
++        fun format(value: Double): String = when {
++            value <= 0 -> "0%"
++            value < 0.00000001 -> "<0.00000001%"
++            else -> String.format(Locale.US, "%." + (if (value < 0.00001) 8 else 5) + "f%%", value)
++        }
++    }
++}
++
++/** A pinned country survives both GPS changes and process restarts. */
++internal class CountryChoice(initialDetected:String?, initialManual:String?) {
++    var detected = initialDetected
++        private set
++    var manual = initialManual
++        private set
++    val displayed get() = manual ?: detected
++    fun observe(code:String?):Boolean {
++        if (code==null || code==detected) return false
++        detected=code
++        return true
++    }
++    fun select(code:String?) { manual=code }
++}
+diff -ruN -x .gradle -x .kotlin -x build -x countries.bin -x SOURCE-BUILD-NOTES.txt signed77/app/src/main/java/com/earthunlock/app/CountryPanel.kt v78/app/src/main/java/com/earthunlock/app/CountryPanel.kt
+--- signed77/app/src/main/java/com/earthunlock/app/CountryPanel.kt	1970-01-01 09:00:00.000000000 +0900
++++ v78/app/src/main/java/com/earthunlock/app/CountryPanel.kt	2026-12-28 20:28:55.404788059 +0900
+@@ -0,0 +1,210 @@
++package com.earthunlock.app
++
++import android.app.Activity
++import android.app.AlertDialog
++import android.content.Context
++import android.graphics.Color
++import android.text.TextUtils
++import android.util.TypedValue
++import android.view.Gravity
++import android.view.View
++import android.view.ViewGroup
++import android.widget.*
++import java.text.Collator
++import java.util.Locale
++import java.util.concurrent.Executors
++import java.util.concurrent.atomic.AtomicBoolean
++import kotlin.math.roundToInt
++
++internal class CountryPanel(private val host: Activity) {
++    private val prefs = host.getSharedPreferences("app_settings", Context.MODE_PRIVATE)
++    private val worker = Executors.newSingleThreadExecutor()
++    private val closed = AtomicBoolean()
++    private val locale = host.resources.configuration.locales[0]
++    private val choice = CountryChoice(prefs.getString("detected_country", null),
++        prefs.getString("selected_country", null))
++    private val manual get() = choice.manual
++    private var codes = emptyList<String>()
++    private var shares: Map<String,Double>? = null
++    private var index: CountryIndex? = null
++    private var totals: CountryTotals? = null
++    private var database: TrackStore? = null
++    private var pending = false
++    private var requested: Triple<Double,Double?,Double?>? = null
++    private var last: Triple<Double,Double?,Double?>? = null
++    private val title = TextView(host)
++    private val percent = TextView(host)
++    val row = LinearLayout(host)
++    private fun dp(v:Int) = (host.resources.displayMetrics.density*v).roundToInt()
++    init {
++        for (v in listOf(title,percent)) {
++            v.includeFontPadding = false
++            v.maxLines = 1
++            v.gravity = Gravity.CENTER_VERTICAL
++            v.setTextColor(Color.rgb(0,94,153))
++            v.setTypeface(null,android.graphics.Typeface.BOLD)
++            v.setAutoSizeTextTypeUniformWithConfiguration(if(v==title) 10 else 9,if(v==title) 13 else 15,1,TypedValue.COMPLEX_UNIT_DIP)
++        }
++        title.ellipsize = TextUtils.TruncateAt.END
++        percent.gravity = Gravity.END or Gravity.CENTER_VERTICAL
++        row.addView(title,LinearLayout.LayoutParams(0,-1,1.1f))
++        row.addView(percent,LinearLayout.LayoutParams(0,-1,1f))
++        title.addOnLayoutChangeListener { _,l,_,r,_,oldL,_,oldR,_ ->
++            if(r-l!=oldR-oldL) render()
++        }
++        row.setOnClickListener { choose() }
++        render()
++    }
++    private fun name(code:String) = Locale("",code).getDisplayCountry(locale)
++    private fun flag(code:String) = code.map { String(Character.toChars(0x1F1E6 + (it-'A'))) }.joinToString("")
++    private fun render() {
++        val code = choice.displayed
++        val label = code?.let { flag(it)+" "+name(it) } ?: host.getString(R.string.country_pick)
++        val minPaint=android.graphics.Paint(title.paint).apply { textSize=dp(10).toFloat() }
++        val short = code!=null && title.width>0 && minPaint.measureText("$label ▾")>title.width
++        title.text = if(short && code!=null) flag(code)+" "+code+" ▾" else "$label ▾"
++        percent.text = if(code==null || shares==null) "—" else CountryTotals.format(shares!![code] ?: 0.0)
++        row.contentDescription = host.getString(R.string.country_pick)+", "+label+", "+percent.text+
++            if(manual==null) ", "+host.getString(R.string.country_auto) else ""
++    }
++
++    // One scan per activity, then only append-only rows from recording and backup merges.
++    // Keep only the newest refresh if the user travels while a large map is loading.
++    fun refresh(area:Double,lat:Double?,lon:Double?) {
++        if(closed.get()) return
++        val key = Triple(area,lat,lon)
++        requested = key
++        if (pending || last==key) return
++        val needsScan = last?.first != area || shares == null
++        pending = true
++        worker.execute {
++            try {
++                val atlas = index ?: CountryIndex(host.assets.open("countries.bin")).also { index=it }
++                val current = if(lat!=null && lon!=null) atlas.locate(lat,lon) else null
++                val db = database ?: TrackStore(host.applicationContext).also { database=it }
++                val sum = totals ?: CountryTotals(atlas).also { totals=it }
++                val all = atlas.sizes.keys.toList()
++                host.runOnUiThread {
++                    if(!closed.get()) {
++                        codes = all
++                        if(choice.observe(current)) {
++                            prefs.edit().putString("detected_country",current).apply()
++                            render()
++                        }
++                    }
++                }
++                while(needsScan && !closed.get()) {
++                    val start = sum.lastRow
++                    db.readableDatabase.rawQuery(
++                        "SELECT rowid,cell_x,cell_y FROM explored_cells WHERE rowid>? ORDER BY rowid LIMIT 8192",
++                        arrayOf(start.toString())).use { c ->
++                        while(c.moveToNext()) sum.add(c.getLong(0),c.getInt(1),c.getInt(2))
++                    }
++                    if(sum.lastRow==start) break
++                }
++                val result = sum.percentages()
++                host.runOnUiThread {
++                    if(!closed.get()) {
++                        last=key
++                        shares=result
++                        render()
++                    }
++                }
++            } catch(e:Exception) {
++                android.util.Log.w("CountryPanel","Country totals unavailable",e)
++                host.runOnUiThread { if(!closed.get()) { shares=null; render() } }
++            } finally {
++                host.runOnUiThread {
++                    pending=false
++                    requested?.takeIf { it!=key }?.let { refresh(it.first,it.second,it.third) }
++                }
++            }
++        }
++    }
++    fun close() {
++        closed.set(true)
++        worker.execute { database?.close() }
++        worker.shutdown()
++    }
++
++    private fun choose() {
++        if(codes.isEmpty()) {
++            Toast.makeText(host,R.string.country_wait,Toast.LENGTH_SHORT).show()
++            return
++        }
++        val box = LinearLayout(host).apply {
++            orientation=LinearLayout.VERTICAL
++            setPadding(dp(16),dp(4),dp(16),0)
++        }
++        val search = EditText(host).apply {
++            setSingleLine()
++            setHint(R.string.country_search)
++        }
++        val list = ListView(host)
++        val auto = TextView(host).apply {
++            text=host.getString(R.string.country_auto)+(if(manual==null) "  ✓" else "")
++            setTextColor(Color.rgb(0,94,153))
++            textSize=16f
++            gravity=Gravity.CENTER_VERTICAL
++        }
++        box.addView(auto,LinearLayout.LayoutParams(-1,dp(48)))
++        box.addView(search,LinearLayout.LayoutParams(-1,dp(48)))
++        box.addView(list,LinearLayout.LayoutParams(-1,0,1f))
++        val collator = Collator.getInstance(locale)
++        val names = codes.associateWith { name(it) }
++        val sorted = codes.sortedWith { a,b -> collator.compare(names[a],names[b]) }
++        val visited = shares.orEmpty().keys
++        val dialog=AlertDialog.Builder(host).setTitle(R.string.country_pick)
++            .setView(box).setNegativeButton(android.R.string.cancel,null).create()
++        fun select(code:String?) {
++            choice.select(code)
++            prefs.edit().putString("selected_country",code).apply()
++            render()
++            dialog.dismiss()
++        }
++        auto.setOnClickListener { select(null) }
++        val entries = mutableListOf<Pair<String?,String>>()
++        val adapter = object:ArrayAdapter<String>(host,android.R.layout.simple_list_item_1) {
++            override fun isEnabled(position:Int) = entries[position].first!=null
++            override fun areAllItemsEnabled()=false
++            override fun getView(position:Int,convertView:View?,parent:ViewGroup):View {
++                val v=super.getView(position,convertView,parent) as TextView
++                val header=!isEnabled(position)
++                v.textSize=if(header) 13f else 16f
++                v.setTextColor(if(header) Color.rgb(0,94,153) else search.currentTextColor)
++                return v
++            }
++        }
++        fun filter(q:String) {
++            entries.clear()
++            val found=sorted.filter { it.contains(q,true) || names.getValue(it).contains(q,true) ||
++                Locale("",it).getDisplayCountry(Locale.ENGLISH).contains(q,true) }
++            fun group(label:Int,items:List<String>) {
++                if(items.isEmpty()) return
++                entries.add(null to host.getString(label))
++                for(c in items) entries.add(c to (flag(c)+"  "+names[c]+if(c==manual) "  ✓" else ""))
++            }
++            group(R.string.country_visited,found.filter { it in visited })
++            group(R.string.country_all,found.filterNot { it in visited })
++            if(found.isEmpty()) entries.add(null to host.getString(R.string.country_empty))
++            adapter.setNotifyOnChange(false)
++            adapter.clear()
++            adapter.addAll(entries.map { it.second })
++            adapter.notifyDataSetChanged()
++            list.setSelection(0)
++        }
++        list.adapter=adapter
++        list.setOnItemClickListener { _,_,pos,_ -> entries[pos].first?.let { select(it) } }
++        search.addTextChangedListener(object:android.text.TextWatcher {
++            override fun afterTextChanged(s:android.text.Editable?)=filter(s.toString().trim())
++            override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int) {}
++            override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int) {}
++        })
++        filter("")
++        dialog.show()
++        dialog.window?.apply {
++            setLayout(minOf(dp(460),host.resources.displayMetrics.widthPixels),(host.resources.displayMetrics.heightPixels*0.78).toInt())
++            setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
++        }
++    }
++}
+diff -ruN -x .gradle -x .kotlin -x build -x countries.bin -x SOURCE-BUILD-NOTES.txt signed77/app/src/main/java/com/earthunlock/app/MainActivity.kt v78/app/src/main/java/com/earthunlock/app/MainActivity.kt
+--- signed77/app/src/main/java/com/earthunlock/app/MainActivity.kt	2026-12-20 23:49:24.000000000 +0900
++++ v78/app/src/main/java/com/earthunlock/app/MainActivity.kt	2026-12-28 20:25:58.262971790 +0900
+@@ -48,6 +48,7 @@
+     private lateinit var map: MapView
+     private lateinit var fog: FogOverlay
+     private lateinit var countText: TextView
++    private lateinit var countryPanel: CountryPanel
+     private lateinit var percentText: TextView
+     private lateinit var recordActionButton: Button
+     private var startRequestedAt = 0L
+@@ -440,9 +441,40 @@
+             textSize = 12f
+             setTextColor(Color.rgb(71, 92, 111))
+         })
+-        metricsColumn.addView(countText, LinearLayout.LayoutParams(-1, dp(42)))
+-        metricsColumn.addView(percentText, LinearLayout.LayoutParams(-1, -2))
+-        metricsColumn.addView(trackingStatusText, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
++        fun fit(v: TextView, min: Int, max: Int, end: Boolean = false) {
++            v.includeFontPadding = false
++            v.maxLines = 1
++            v.gravity = Gravity.CENTER_VERTICAL or (if (end) Gravity.END else Gravity.START)
++            v.ellipsize = android.text.TextUtils.TruncateAt.END
++            v.setAutoSizeTextTypeUniformWithConfiguration(min,max,1,android.util.TypedValue.COMPLEX_UNIT_DIP)
++        }
++        fit(countText,12,25)
++        fit(trackingStatusText,9,11,true)
++        val amount = LinearLayout(this)
++        amount.addView(countText, LinearLayout.LayoutParams(0,-1,1.65f))
++        amount.addView(trackingStatusText, LinearLayout.LayoutParams(0,-1,1f))
++        metricsColumn.addView(amount,LinearLayout.LayoutParams(-1,dp(28)))
++        countryPanel = CountryPanel(this)
++        val ratios = LinearLayout(this).apply {
++            orientation = LinearLayout.VERTICAL
++            setOnClickListener { countryPanel.row.performClick() }
++            importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
++        }
++        ratios.addView(countryPanel.row,LinearLayout.LayoutParams(-1,dp(25)))
++        val world = LinearLayout(this)
++        val globe = TextView(this).apply {
++            text = getString(R.string.country_world)
++            setTextColor(Color.rgb(71,92,111))
++        }
++        fit(globe,9,12)
++        fit(percentText,9,13,true)
++        percentText.setPadding(0,0,0,0)
++        percentText.text = "—"
++        percentText.setTypeface(null,android.graphics.Typeface.BOLD)
++        world.addView(globe,LinearLayout.LayoutParams(0,-1,0.9f))
++        world.addView(percentText,LinearLayout.LayoutParams(0,-1,1.2f))
++        ratios.addView(world,LinearLayout.LayoutParams(-1,dp(23)))
++        metricsColumn.addView(ratios,LinearLayout.LayoutParams(-1,dp(48)))
+         panel.addView(metricsColumn, LinearLayout.LayoutParams(0, -2, 1f))
+         val recordToolsColumn = LinearLayout(this).apply {
+             orientation = LinearLayout.VERTICAL
+@@ -469,13 +501,15 @@
+             }
+         }
+ 
+-        val areaLabel = metricsColumn.getChildAt(0)
++        val areaLabel = metricsColumn.getChildAt(0) as TextView
++        fit(areaLabel,9,12)
+         metricsColumn.removeViewAt(0)
+         val areaHeader = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+         areaHeader.addView(areaLabel, LinearLayout.LayoutParams(0, -2, 1f))
+-        areaHeader.addView(routeToggle, LinearLayout.LayoutParams(-2, dp(32)))
+-        metricsColumn.addView(areaHeader, 0, LinearLayout.LayoutParams(-1, dp(32)))
+-        countText.layoutParams = countText.layoutParams.apply { height = dp(34) }
++        fit(routeToggle,9,11)
++        areaHeader.addView(routeToggle, LinearLayout.LayoutParams(0, dp(24),1.48f))
++        metricsColumn.addView(areaHeader, 0, LinearLayout.LayoutParams(-1, dp(24)))
++
+         recordToolsColumn.addView(timelineButton, LinearLayout.LayoutParams(-1, dp(48)))
+         recordToolsColumn.addView(recordActionButton, LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(4) })
+         // On wide screens keep the controls compact instead of stretching across the map.
+@@ -1468,7 +1502,10 @@
+                                 countText.text = areaLabel
+                                 countText.contentDescription = getString(R.string.dashboard_area_accessibility, areaLabel)
+                             }
+-                            val percent = getString(R.string.dashboard_earth_percent, percentLabel)
++                            val percent = percentLabel
++                            percentText.contentDescription = getString(R.string.dashboard_earth_percent,percentLabel)
++                            countryArea = area
++                            countryPanel.refresh(area,lastKnownPosition?.latitude,lastKnownPosition?.longitude)
+                             if (percentText.text.toString() != percent) percentText.text = percent
+                             refreshTrackingStatus()
+                         } else {
+@@ -1569,8 +1606,10 @@
+         }
+     }
+ 
++    private var countryArea: Double? = null
+     private fun updateCurrentPosition(point: GeoPoint, center: Boolean) {
+         lastKnownPosition = point
++        countryArea?.let { countryPanel.refresh(it,point.latitude,point.longitude) }
+         currentMarker.position = point
+         if (!map.overlays.contains(currentMarker)) map.overlays.add(currentMarker)
+         if (center || followUserLocation) map.controller.animateTo(point)
+@@ -1724,6 +1763,7 @@
+         zoomAnimator?.cancel()
+         orientationAnimator?.cancel()
+ 
++        if (::countryPanel.isInitialized) countryPanel.close()
+         activityShuttingDown.set(true)
+         cancelPendingFogRefresh()
+         // Invalidate pending UI callbacks, then let the single-thread executor finish
+diff -ruN -x .gradle -x .kotlin -x build -x countries.bin -x SOURCE-BUILD-NOTES.txt signed77/app/src/main/res/values/countries.xml v78/app/src/main/res/values/countries.xml
+--- signed77/app/src/main/res/values/countries.xml	1970-01-01 09:00:00.000000000 +0900
++++ v78/app/src/main/res/values/countries.xml	2026-12-28 20:25:58.265630587 +0900
+@@ -0,0 +1,10 @@
++<resources>
++    <string name="country_pick">Select country</string>
++    <string name="country_auto">Auto-detect from location</string>
++    <string name="country_search">Search countries</string>
++    <string name="country_visited">Visited</string>
++    <string name="country_all">All countries and regions</string>
++    <string name="country_empty">No matches</string>
++    <string name="country_wait">Loading countries…</string>
++    <string name="country_world">🌏 Earth</string>
++</resources>
+diff -ruN -x .gradle -x .kotlin -x build -x countries.bin -x SOURCE-BUILD-NOTES.txt signed77/app/src/main/res/values-ja/countries.xml v78/app/src/main/res/values-ja/countries.xml
+--- signed77/app/src/main/res/values-ja/countries.xml	1970-01-01 09:00:00.000000000 +0900
++++ v78/app/src/main/res/values-ja/countries.xml	2026-12-28 20:25:58.265410522 +0900
+@@ -0,0 +1,10 @@
++<resources>
++    <string name="country_pick">探索する国を選択</string>
++    <string name="country_auto">現在地から自動検出</string>
++    <string name="country_search">国を検索</string>
++    <string name="country_visited">訪れた国</string>
++    <string name="country_all">すべての国と地域</string>
++    <string name="country_empty">検索結果なし</string>
++    <string name="country_wait">国の情報を読み込んでいます</string>
++    <string name="country_world">🌏 地球全体</string>
++</resources>
+diff -ruN -x .gradle -x .kotlin -x build -x countries.bin -x SOURCE-BUILD-NOTES.txt signed77/app/src/main/res/values-ko/countries.xml v78/app/src/main/res/values-ko/countries.xml
+--- signed77/app/src/main/res/values-ko/countries.xml	1970-01-01 09:00:00.000000000 +0900
++++ v78/app/src/main/res/values-ko/countries.xml	2026-12-28 20:25:58.263152056 +0900
+@@ -0,0 +1,10 @@
++<resources>
++    <string name="country_pick">탐험 국가 선택</string>
++    <string name="country_auto">현재 위치 자동 감지</string>
++    <string name="country_search">국가 검색</string>
++    <string name="country_visited">방문한 국가</string>
++    <string name="country_all">전체 국가 및 지역</string>
++    <string name="country_empty">검색 결과 없음</string>
++    <string name="country_wait">국가 정보를 준비하고 있어요</string>
++    <string name="country_world">🌏 지구 전체</string>
++</resources>
+diff -ruN -x .gradle -x .kotlin -x build -x countries.bin -x SOURCE-BUILD-NOTES.txt signed77/app/src/test/java/com/earthunlock/app/CountryIndexTest.kt v78/app/src/test/java/com/earthunlock/app/CountryIndexTest.kt
+--- signed77/app/src/test/java/com/earthunlock/app/CountryIndexTest.kt	1970-01-01 09:00:00.000000000 +0900
++++ v78/app/src/test/java/com/earthunlock/app/CountryIndexTest.kt	2026-12-28 20:28:24.621694111 +0900
+@@ -0,0 +1,55 @@
++package com.earthunlock.app
++
++import org.junit.Assert.*
++import org.junit.Test
++import java.io.File
++import kotlin.math.roundToInt
++
++class CountryIndexTest {
++    private val index by lazy { CountryIndex(File("src/main/assets/countries.bin").inputStream()) }
++    @Test fun autoPinRestartAndReturn() {
++        val selection=CountryChoice(null,null)
++        assertNull(selection.displayed)
++        selection.observe("KR")
++        assertEquals("KR",selection.displayed)
++        selection.observe("JP")
++        assertEquals("JP",selection.displayed)
++        selection.observe(null)
++        assertEquals("JP",selection.displayed)
++        selection.select("BR")
++        selection.observe("KR")
++        val restored=CountryChoice(selection.detected,selection.manual)
++        assertEquals("BR",restored.displayed)
++        restored.select(null)
++        assertEquals("KR",restored.displayed)
++    }
++    @Test fun locations() {
++        assertEquals(250,index.sizes.size)
++        assertEquals("KR",index.locate(36.1195,128.3446))
++        assertEquals("KR",index.locate(33.45,126.57))
++        assertEquals("JP",index.locate(33.59,130.42))
++        assertEquals("RU",index.locate(55.7558,37.6173))
++        assertEquals("BR",index.locate(-23.55,-46.63))
++        assertEquals("US",index.locate(40.7484,-73.9857))
++        assertEquals("CA",index.locate(49.04,-122.76))
++        assertEquals("US",index.locate(48.96,-122.76))
++        assertEquals("LS",index.locate(-29.3,27.5))
++        assertNull(index.locate(0.0,-140.0))
++        assertNull(index.locate(Double.NaN,128.0))
++    }
++    @Test fun historicalAndRestoredCells() {
++        val totals = CountryTotals(index)
++        fun cell(deg:Double) = (Math.toRadians(deg)*TrackMath.EARTH_RADIUS_METERS/TrackStore.CELL_METERS).roundToInt()
++        totals.add(1,cell(128.3446),cell(36.1195))
++        val kr=totals.percentages().getValue("KR")
++        assertTrue(kr>0)
++        totals.add(1,cell(128.3446),cell(36.1195))
++        totals.add(2,cell(130.42),cell(33.59))
++        totals.add(3,cell(-140.0),0)
++        assertEquals(setOf("KR","JP"),totals.percentages().keys)
++        assertEquals(kr,totals.percentages().getValue("KR"),0.0)
++        assertEquals("0%",CountryTotals.format(0.0))
++        assertEquals("0.00548%",CountryTotals.format(0.00548))
++        assertEquals("<0.00000001%",CountryTotals.format(1e-11))
++    }
++}
+diff -ruN -x .gradle -x .kotlin -x build -x countries.bin -x SOURCE-BUILD-NOTES.txt signed77/scripts/countries.py v78/scripts/countries.py
+--- signed77/scripts/countries.py	1970-01-01 09:00:00.000000000 +0900
++++ v78/scripts/countries.py	2026-12-28 20:23:37.869087471 +0900
+@@ -0,0 +1,55 @@
++"""Rebuild offline country shapes from Natural Earth 1:10m map units (public domain).
++Run from project root with python scripts/countries.py [local-zip].
++Denominators and numerator use the same spherical earth. Excludes unassigned areas.
++"""
++import hashlib, math, struct, sys, io, zipfile, urllib.request, collections
++from pathlib import Path
++url = 'https://naturalearth.s3.amazonaws.com/10m_cultural/ne_10m_admin_0_map_units.zip'
++raw = Path(sys.argv[1]).read_bytes() if len(sys.argv)>1 else urllib.request.urlopen(url,timeout=60).read()
++assert hashlib.sha256(raw).hexdigest()=='45bebe2aaf8bf42b9daf4428594925bcb11eabd32fe9dc6e0acf681438053eb5'
++z=zipfile.ZipFile(io.BytesIO(raw))
++def read(ext):
++    return z.read(next(n for n in z.namelist() if n.endswith(ext)))
++db=read('.dbf')
++head,size=struct.unpack_from('<HH',db,8)
++fields={}
++off=1
++for i in range(32,head-1,32):
++    name=db[i:i+11].strip(b'\0').decode()
++    fields[name]=slice(off,off+db[i+16])
++    off+=db[i+16]
++shp=read('.shp')
++idx=read('.shx')
++groups=collections.defaultdict(list)
++for i in range((len(idx)-100)//8):
++    row=db[head+i*size:head+(i+1)*size]
++    code=row[fields['ISO_A2_EH']].rstrip(bytes([0,32])).decode()
++    name=row[fields['NAME']].rstrip(bytes([0,32])).decode()
++    if name in ('Johnston Atoll','Jarvis I.','Baker I.','Howland I.','Wake Atoll','Midway Is.','Navassa I.','Palmyra Atoll','Kingman Reef'):code='UM'
++    code={'Somaliland':'SO','N. Cyprus':'CY','Korean DMZ (south)':'KR','Korean DMZ (north)':'KP'}.get(name,code)
++    if code in ('-99','XD'):continue
++    start=struct.unpack_from('>I',idx,100+8*i)[0]*2+8
++    parts,n=struct.unpack_from('<ii',shp,start+36)
++    offsets=list(struct.unpack_from('<%di'%parts,shp,start+44))+[n]
++    pts=start+44+parts*4
++    for a,b in zip(offsets,offsets[1:]):
++        groups[code].append(list(struct.iter_unpack('<dd',shp[pts+a*16:pts+b*16])))
++target=Path('app/src/main/assets/countries.bin')
++target.parent.mkdir(parents=True,exist_ok=True)
++with target.open('wb') as f:
++    f.write(struct.pack('>I',len(groups)))
++    for code,rings in sorted(groups.items()):
++        area=0.
++        data=bytearray()
++        for ring in rings:
++            for (x,y),(u,v) in zip(ring,ring[1:]):
++                area+=math.radians(u-x)*(math.sin(math.radians(y))+math.sin(math.radians(v)))
++            pts=[(round(x*1e6),round(y*1e6)) for x,y in ring]
++            data.extend(struct.pack('>i',len(pts)))
++            for x,y in pts:data.extend(struct.pack('>ii',x,y))
++        area=abs(area)*6371000**2/2
++        assert area>0
++        f.write(struct.pack('>2sdi',code.encode(),area,len(rings)))
++        f.write(data)
++        if code in ('KR','JP','BR','RU','US','AQ'):print(code,area/1e6)
++print(len(groups),target.stat().st_size)
+diff -ruN -x .gradle -x .kotlin -x build -x countries.bin -x SOURCE-BUILD-NOTES.txt signed77/scripts/verify-play-release-policy.py v78/scripts/verify-play-release-policy.py
+--- signed77/scripts/verify-play-release-policy.py	2026-12-20 23:49:24.000000000 +0900
++++ v78/scripts/verify-play-release-policy.py	2026-12-28 20:26:09.231312529 +0900
+@@ -57,8 +57,8 @@
+ 
+ 
+ assert 'collection("exploration_backups").document(user.uid).collection("chunks")' in manager
+-assert 'versionCode = 130' in gradle
+-assert 'versionName = "0.10.77"' in gradle
++assert 'versionCode = 131' in gradle
++assert 'versionName = "0.10.78"' in gradle
+ assert 'isMinifyEnabled = true' in gradle
+ assert 'isShrinkResources = true' in gradle
+ assert 'proguard-android-optimize.txt' in gradle
+diff -ruN -x .gradle -x .kotlin -x build -x countries.bin -x SOURCE-BUILD-NOTES.txt signed77/scripts/verify-v1061-continuity.py v78/scripts/verify-v1061-continuity.py
+--- signed77/scripts/verify-v1061-continuity.py	2026-12-20 23:49:24.000000000 +0900
++++ v78/scripts/verify-v1061-continuity.py	2026-12-28 20:26:09.230711131 +0900
+@@ -6,7 +6,7 @@
+ f=(src/"PreciseMovementFilter.kt").read_text()
+ db=(src/"TrackStore.kt").read_text()
+ gradle=Path("app/build.gradle.kts").read_text()
+-assert "versionCode = 130" in gradle and 'versionName = "0.10.77"' in gradle
++assert "versionCode = 131" in gradle and 'versionName = "0.10.78"' in gradle
+ assert '540_000L' not in p and '480_000L' in p
+ assert 'fast -> 3_000L; precise -> 5_000L; else -> 15_000L' in s
+ assert 'power.canHold(now())' in s and 'power.beginHold()' in s and 'power.moving(now())' in s
